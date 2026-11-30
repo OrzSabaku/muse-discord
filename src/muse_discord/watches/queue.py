@@ -3,14 +3,14 @@
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from muse_discord.message_queue import QueueFiles
+from muse_discord.message_queue import WorkerQueue
 from muse_discord.owner.capabilities import CapabilityIssuer
 from muse_discord.reply_state import ReplyState
 
 
 @dataclass
 class WatchQueue:
-    queue_source: Callable[[], QueueFiles]
+    queue_source: Callable[[], WorkerQueue]
     replies: ReplyState
     capabilities: CapabilityIssuer
     owners_source: Callable[[], set[str]]

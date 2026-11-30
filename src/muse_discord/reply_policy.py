@@ -13,7 +13,7 @@ from muse_discord import muse_watches as W
 from muse_discord import reply_protocol
 from muse_discord.generated_replies import GeneratedReplies
 from muse_discord.message_models import PROACTIVE_KIND
-from muse_discord.message_queue import QueueFiles
+from muse_discord.message_queue import WorkerQueue
 from muse_discord.messaging.formatting import normalize_parts
 from muse_discord.outbox_store import redact_nonces
 from muse_discord.owner.authorization import OwnerAuthorization
@@ -30,7 +30,7 @@ class ReplyPolicy:
     generated: GeneratedReplies
     watches: WatchDelivery
     proactive_outbox: Callable[[dict, dict], Any]
-    queue: QueueFiles
+    queue: WorkerQueue
     rejected_path: str
     max_reply_chars: int
 

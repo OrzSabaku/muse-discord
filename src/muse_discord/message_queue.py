@@ -1,6 +1,7 @@
 """Shared worker queue: read snapshots and apply deltas under one bounded lock."""
 
 from dataclasses import dataclass
+from typing import Protocol
 
 from muse_discord import storage
 
@@ -13,6 +14,11 @@ def answered_id(state, item):
         return item["item"]
     reply_to = item.get("reply_to")
     return state.get("reply_aliases", {}).get(reply_to) or reply_to
+
+
+class WorkerQueue(Protocol):
+    def load(self) -> list: ...
+    def edit(self, add=(), drop=None) -> int: ...
 
 
 @dataclass(frozen=True)
@@ -64,18 +70,22 @@ class QueueFiles:
             queue = self.load()
         except OSError, ValueError:
             queue = []
-        frags, owners, channels = {}, {}, {}
-        for q in queue:
-            if not isinstance(q, dict) or not q.get("message_id"):
-                continue
-            mid = str(q["message_id"])
-            channels[mid] = str(q.get("channel_id") or "")
-            for f in q.get("burst_fragments") or []:
-                if isinstance(f, dict) and f.get("message_id"):
-                    frags[str(f["message_id"])] = mid
-            if queued_owner_dm(state, q, owner_ids):
-                owners[mid] = str(q.get("channel_id") or "")
-        return {"frags": frags, "owners": owners, "channels": channels}
+        return index_items(queue, state, owner_ids)
+
+
+def index_items(queue, state, owner_ids):
+    frags, owners, channels = {}, {}, {}
+    for q in queue:
+        if not isinstance(q, dict) or not q.get("message_id"):
+            continue
+        mid = str(q["message_id"])
+        channels[mid] = str(q.get("channel_id") or "")
+        for f in q.get("burst_fragments") or []:
+            if isinstance(f, dict) and f.get("message_id"):
+                frags[str(f["message_id"])] = mid
+        if queued_owner_dm(state, q, owner_ids):
+            owners[mid] = str(q.get("channel_id") or "")
+    return {"frags": frags, "owners": owners, "channels": channels}
 
 
 def owner_dm_metadata(meta, owners):

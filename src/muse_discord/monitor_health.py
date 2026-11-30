@@ -1,6 +1,7 @@
 """Liveness and permanent credential failure markers for the watchdog."""
 
 import os
+import socket
 import sys
 import time
 from collections.abc import Callable
@@ -8,6 +9,16 @@ from dataclasses import dataclass, field
 
 HEARTBEAT_INTERVAL_SECS = 30
 EXIT_TOKEN_REJECTED = 3
+
+
+def notify_service(message):
+    """sd_notify from the main process (no helper process or extra dependency)."""
+    address = os.getenv("NOTIFY_SOCKET")
+    if address:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as client:
+            client.sendto(
+                message.encode("ascii"), "\0" + address[1:] if address.startswith("@") else address
+            )
 
 
 @dataclass

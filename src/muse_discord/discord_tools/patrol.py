@@ -5,6 +5,7 @@ credentials. This is a local trust boundary, not isolation from a process that
 can rewrite those files or access the bot token directly.
 """
 
+import os
 import sys
 import tomllib
 from functools import partial
@@ -12,6 +13,8 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictStr, ValidationError
+
+from muse_discord.instance import Instance
 
 from .cli import CommandCLI
 from .session import ToolSession
@@ -68,8 +71,12 @@ class PatrolAuthorization:
 
 
 def create_patrol_cli(package_dir: str, profile: str) -> CommandCLI:
+    instance = Instance.configured()
+    if instance and profile != os.environ.get("MUSE_DISCORD_PATROL_PROFILE"):
+        raise SystemExit("Refusing: profile not selected by trusted patrol launcher.")
+    config_dir = instance.config.parent if instance else Path(package_dir)
     try:
-        with (Path(package_dir) / "patrol.toml").open("rb") as source:
+        with (config_dir / "patrol.toml").open("rb") as source:
             config = PatrolConfig.model_validate(tomllib.load(source))
         grant = config.profiles[profile]
     except OSError, UnicodeError, tomllib.TOMLDecodeError, ValidationError, KeyError:
@@ -77,7 +84,7 @@ def create_patrol_cli(package_dir: str, profile: str) -> CommandCLI:
             "Refusing: patrol configuration or profile is unavailable or invalid."
         ) from None
     session = ToolSession(package_dir)
-    session.read_state_file = str(Path(package_dir) / grant.read_state)
+    session.read_state_file = str(Path(session.package_dir) / grant.read_state)
     session.token = session.load_token()
     return CommandCLI(session, PatrolAuthorization(session, grant))
 

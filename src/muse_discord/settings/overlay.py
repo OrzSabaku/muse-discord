@@ -10,6 +10,8 @@ from datetime import UTC, datetime
 
 import yaml
 
+from muse_discord.instance import Instance
+from muse_discord.settings import database
 from muse_discord.settings.values import SettingsError, _id_str, format_key, normalize
 from muse_discord.storage import atomic_write_text
 
@@ -29,10 +31,15 @@ def _yload(stream):
 
 
 def overlay_path_for(config_path):
+    instance = Instance.configured()
+    if instance and os.path.abspath(config_path) == str(instance.config):
+        return str(instance.state / "settings.sqlite")
     return os.path.join(os.path.dirname(os.path.abspath(config_path)), OVERLAY_NAME)
 
 
 def _read_yaml(path):
+    if os.path.basename(path) == "settings.sqlite":
+        return database.read(path)
     if not os.path.exists(path):
         return {}
     with open(path) as f:
@@ -121,6 +128,10 @@ def overlay_lock(overlay_path):
     across processes (the monitor, bin/settings.py): flock on
     config.discord.yaml.lock. Re-entrant within a thread."""
     key = os.path.abspath(overlay_path)
+    if os.path.basename(key) == "settings.sqlite":
+        with database.transaction(key, write=True):
+            yield
+        return
     held = getattr(_LOCKS, "held", None)
     if held is None:
         held = _LOCKS.held = set()
@@ -150,6 +161,9 @@ OVERLAY_HEADER = (
 
 
 def _write_overlay_doc(path, doc):
+    if os.path.basename(path) == "settings.sqlite":
+        database.write(path, doc)
+        return
     body = yaml.safe_dump(
         {"version": 1, "values": doc.get("values") or {}, "history": doc.get("history") or []},
         sort_keys=False,

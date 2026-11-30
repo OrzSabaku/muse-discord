@@ -1,0 +1,60 @@
+# Linuxで通常返信ワーカーを隔離する
+
+このモードでは、モニターがDiscordに接続し、ワーカーは割り当てられたメッセージの返信本文か「返信不要」を返します。キュー、リース、返信結果、投稿ごとの送信記録はインスタンスの `work.sqlite` に保存します。通常返信専用です。従来の生成添付、所有者コマンド、外部アプリ、リマインダー発火、proactive用の依頼はワーカーに渡しません。これらが必要なインスタンスは切り替えないでください。
+
+## 初期配置
+
+以下はインスタンス名 `demo` の例です。Linuxのシステムサービスとして、管理者が配置します。
+
+1. `muse-ipc-demo` グループと、ログイン不可の専用ユーザー `muse-mon-demo`、`muse-work-demo` を用意します。他のインスタンスとユーザーを共有せず、ワーカーにsudoや他のサービスの資格情報を与えません。両サービスの実行グループはユニットで `muse-ipc-demo` に指定します。
+2. コードと3.15系Pythonの仮想環境を `/opt/muse-discord` に配置し、`uv sync --locked --no-dev` で依存を導入します。Python本体と仮想環境は `ProtectHome=yes` のサービスから実行できる場所に置き、コード、親ディレクトリ、仮想環境は管理者だけが書き換えられるようにします。
+3. `/etc/muse-discord/demo/config.yaml` に設定を置き、`token_from` はモニターだけが読めるトークンファイルを指定します。このディレクトリにワーカーの読み書き権限を付けません。Discord側の設定変更とその他の運用データは `/var/lib/muse-discord-demo/` に保存されます。
+4. `/etc/muse-workers/demo/adapter` に、ワーカー権限で動かす実行ファイルを用意します。標準入力は1件の文脈を表すJSON、標準出力は `{"text":"返信本文"}` または `{"text":null}` です。実際に使うモデルへの接続はこのアダプターが担当します。例として、常に返信不要とする疎通確認用のアダプターは次のとおりです。
+
+   ```sh
+   #!/bin/sh
+   cat >/dev/null
+   printf '%s\n' '{"text":null}'
+   ```
+
+5. `systemd/muse-*` を `/etc/systemd/system/` に配置し、次を実行します。
+
+   ```sh
+   systemctl daemon-reload
+   systemctl enable --now muse-monitor@demo.service muse-worker@demo.timer
+   systemctl status muse-monitor@demo.service muse-worker@demo.timer
+   journalctl -u muse-monitor@demo.service
+   ```
+
+タイマーは同じインスタンスのワーカーを同時に二つ起動しません。ワーカー起動前に `muse-claim@demo.service` がモニター権限で依頼を1件確保し、systemdが `LoadCredential=` でその割り当てだけを渡します。設定したワーカーUIDとソケットの接続元UIDが一致し、提出時にリースが有効な場合だけ結果を受理します。割り当てを引数、ログ、ワーカー間で共有するファイルに載せないでください。
+
+リースは依頼を確保してから10分間です。ワーカーサービスの実行上限は9分で、起動時に9分10秒以上残っている場合だけアダプターを実行します。資格情報の受け渡しなどで起動が遅れた場合は実行せず、期限切れ後に再配布します。結果提出前にワーカーが停止した場合も再配布するため、モデルの実行回数が必ず1回になるわけではありません。
+
+割り当ての応答には128 KiBの上限があります。超過時は履歴（`history`）、連投の断片（`burst_fragments`）、返信元（`reply_to`）の順に必要な分だけ項目を省き、項目名を `context.omitted` に記録します。本文 `content` は切り詰めません。省略後も収まらない依頼は `rejected` として記録し、次の依頼を割り当てます。
+
+## 切り替えと復旧
+
+隔離モードでは、Discord側の設定値とUndo履歴を `settings.sqlite` の同じトランザクションで更新します。従来の設定値と履歴を引き継ぐには、**初回起動前に** `config.discord.yaml` を専用データディレクトリへコピーします。モニターは新規DBを作るときだけ読み込み、以後はDBを使います。管理者が編集する `config.yaml` の形式は変わりません。
+
+従来モードから切り替える際は、旧ワーカーの処理とoutboxの送信が完了したことを確認し、旧フック、巡回ジョブ、watchdog、モニターを停止してからバックアップを取ります。同じBotトークンで新旧モニターを同時に起動しません。未処理・処理中のJSONキューをSQLiteに自動取り込みする機能はありません。未処理の返信が残っている場合は切り替えを延期してください。旧インスタンスから状態を引き継ぐ際は、停止中の `state.json`、台帳、Discord側の設定などを新しい専用データディレクトリへコピーし、所有者をモニターに限定します。
+
+サービス停止時は、新規割り当てと新規送信を止めます。Discordの応答を待てないまま終了しても、再起動後は投稿ごとの記録から再開します。結果不明のまま期限を過ぎた投稿は自動再送しません。所有者は次の読み取り専用クエリでチャンネルと依頼IDを確認できます。
+
+```sh
+sqlite3 -readonly /var/lib/muse-discord-demo/work.sqlite \
+  "SELECT channel,id,reason FROM jobs WHERE status='unknown';"
+```
+
+`unknown` の未確認の投稿本文には自動削除期限がありません。対象チャンネルで送信の有無を確認するまでを保持期間の目安とし、確認後は次のSQLでその依頼の本文だけを消せます。`123456789` は上で確認した依頼IDに置き換えてください。`jobs` の行や送信記録は削除しないでください。依頼を再配布しないために使います。
+
+```sh
+sqlite3 /var/lib/muse-discord-demo/work.sqlite \
+  "UPDATE parts SET body='null' WHERE receipt IS NULL AND job IN
+   (SELECT id FROM jobs WHERE status='unknown' AND id='123456789');"
+```
+
+この操作は現行DBの本文欄を空にします。バックアップの保持期間は別途管理してください。
+
+トークンを拒否されたときは終了コード3で停止し、systemdは自動再起動しません。トークンを直して `systemctl restart muse-monitor@demo` で再開してください。通常の停止には `systemctl stop muse-worker@demo.timer muse-worker@demo.service muse-monitor@demo.service` を使います。
+
+巡回CLIはワーカーではなく信頼する起動側で実行します。同じインスタンス設定を指定し、管理者のジョブで `MUSE_DISCORD_PATROL_PROFILE` と操作を固定します。`patrol.toml` は `config.yaml` と同じディレクトリ、相対指定の既読DBは状態ディレクトリに置きます。ワーカーサービスに巡回用の資格情報を渡してはいけません。

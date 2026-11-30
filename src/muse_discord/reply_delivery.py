@@ -23,7 +23,6 @@ from muse_discord.message_models import (
 )
 from muse_discord.message_queue import answered_id
 from muse_discord.messaging.formatting import normalize_parts
-from muse_discord.messaging.parts import PartDelivery
 from muse_discord.messaging.sending import MessageSender
 from muse_discord.messaging.typing import TypingIndicators
 from muse_discord.owner.memory import OwnerMemory
@@ -34,6 +33,7 @@ from muse_discord.reply_state import ReplyState
 from muse_discord.response_policy import ResponsePolicy
 from muse_discord.watches.delivery import WatchDelivery
 from muse_discord.watches.requests import WatchRequests
+from muse_discord.work_store import OutcomeUnknown, Stopping
 
 SEND_RETRY_SECS = 90
 
@@ -47,6 +47,10 @@ class DeliveryBatch(Protocol):
     settled: list
 
 
+class Parts(Protocol):
+    def send(self, channel_id, parts, reply_to=None, attachments=(), delivery=None) -> Any: ...
+
+
 @dataclass
 class ReplyEffects:
     state: ReplyState
@@ -55,7 +59,7 @@ class ReplyEffects:
     watches: WatchDelivery
     conversation: Conversation
     typing: TypingIndicators
-    parts: PartDelivery
+    parts: Parts
     sender: MessageSender
     response: ResponsePolicy
     directory: DirectoryScopes
@@ -108,9 +112,12 @@ class OutboxDelivery:
             return
         try:
             self.send_payload(auth, payload)
-            self.record_success(auth, actions, payload)
+        except OutcomeUnknown, Stopping:
+            raise
         except Exception as exc:
             self.record_failure(payload, exc)
+        else:
+            self.record_success(auth, actions, payload)
 
     def authorize(self) -> AuthorizedReply | None:
         self.progress["key"] = _outbox_key(self.item)  # see outbox_pass

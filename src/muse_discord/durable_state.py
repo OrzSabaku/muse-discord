@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 
 from muse_discord.message_ledger import MessageLedger
 from muse_discord.message_models import LEDGER_TERMINAL
-from muse_discord.message_queue import QueueFiles
+from muse_discord.message_queue import WorkerQueue
 from muse_discord.storage import atomic_write
 
 
@@ -56,7 +56,7 @@ class StateFile:
 
 @dataclass
 class QueuePublication:
-    queue: QueueFiles
+    queue: WorkerQueue
     state_file: StateFile
     ledger: MessageLedger
 

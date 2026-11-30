@@ -1,0 +1,181 @@
+"""Monitor-private SQLite work queue. No transaction spans worker or Discord I/O."""
+
+import hashlib
+import json
+import os
+import secrets
+import sqlite3
+import time
+from contextlib import closing, contextmanager
+from pathlib import Path
+
+from muse_discord.work_packet import MAX_PACKET, assignment_response, encode
+
+LEASE_SECONDS = 600
+MAX_REPLY_BYTES = 32 * 1024
+TOKEN_BYTES = 32
+ACTIVE = "('ready','leased','submitted')"
+
+
+class Refused(ValueError):
+    """A result did not match a current assignment."""
+
+
+class OutcomeUnknown(Exception):
+    pass
+
+
+class Stopping(Exception):
+    pass
+
+
+def _assignment(row, token, expires):
+    q = json.loads(row["payload"])
+    # Only message context. Never export owner/command grants or local file paths.
+    context = {
+        k: q[k]
+        for k in (
+            "content",
+            "author",
+            "channel_name",
+            "kind",
+            "history",
+            "reply_to",
+            "burst_fragments",
+        )
+        if k in q
+    }
+    assignment = {"id": row["id"], "lease": token, "expires": expires, "context": context}
+    for optional in ("history", "burst_fragments", "reply_to", None):
+        if len(encode(assignment_response(assignment))) <= MAX_PACKET:
+            return assignment
+        if optional in context:
+            del context[optional]
+            context.setdefault("omitted", []).append(optional)
+    return None
+
+
+class WorkStore:
+    def __init__(self, path, clock=time.time):
+        self.path = Path(path)
+        self.clock = clock
+        # Includes SQLite journals: the enclosing directory is monitor-only.
+        info = self.path.parent.stat()
+        if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            raise PermissionError("work database requires a private monitor-owned directory")
+        with self.transaction() as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS jobs (
+                id TEXT PRIMARY KEY, channel TEXT NOT NULL, payload TEXT, kind TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'ready', uid INTEGER, digest BLOB, expires REAL,
+                result TEXT, retry TEXT, due REAL NOT NULL DEFAULT 0, reason TEXT)""")
+            db.execute("CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status, due)")
+            db.execute("""CREATE TABLE IF NOT EXISTS parts (
+                job TEXT NOT NULL REFERENCES jobs(id), ordinal INTEGER NOT NULL,
+                body TEXT NOT NULL, nonce TEXT NOT NULL, started REAL, receipt TEXT,
+                PRIMARY KEY(job, ordinal))""")
+
+    @contextmanager
+    def transaction(self, *, write=True):
+        with closing(sqlite3.connect(self.path, timeout=3)) as db, db:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA foreign_keys=ON")
+            db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            yield db
+
+    def load(self):
+        with self.transaction(write=False) as db:
+            return [
+                json.loads(r[0])
+                for r in db.execute(
+                    f"SELECT payload FROM jobs WHERE status IN {ACTIVE} ORDER BY rowid"
+                )
+            ]
+
+    def edit(self, add=(), drop=None):
+        with self.transaction() as db:
+            if drop:
+                ids = [
+                    r[0]
+                    for r in db.execute(f"SELECT id,payload FROM jobs WHERE status IN {ACTIVE}")
+                    if drop(json.loads(r[1]))
+                ]
+                for mid in ids:
+                    self._finish(db, mid, "cancelled", None)
+            count = 0
+            for q in add:
+                count += db.execute(
+                    "INSERT INTO jobs(id,channel,payload,kind) VALUES(?,?,?,?) "
+                    "ON CONFLICT(id) DO NOTHING",
+                    (q["message_id"], q["channel_id"], json.dumps(q), q["kind"]),
+                ).rowcount
+            return count
+
+    def claim(self, uid):
+        # Release the write lock between rejected jobs.
+        while True:
+            with self.transaction() as db:
+                now = self.clock()
+                row = db.execute(
+                    """SELECT id,payload FROM jobs WHERE kind IN ('mention','dm')
+                    AND (status='ready' OR (status='leased' AND expires<=?))
+                    ORDER BY rowid LIMIT 1""",
+                    (now,),
+                ).fetchone()
+                if row is None:
+                    return None
+                token = secrets.token_hex(TOKEN_BYTES)
+                expires = now + LEASE_SECONDS
+                assignment = _assignment(row, token, expires)
+                if assignment is not None:
+                    db.execute(
+                        "UPDATE jobs SET status='leased',uid=?,digest=?,expires=? WHERE id=?",
+                        (uid, hashlib.sha256(token.encode()).digest(), expires, row["id"]),
+                    )
+                    return assignment
+                self._finish(db, row["id"], "rejected", "assignment exceeds IPC packet limit")
+
+    def submit(self, uid, mid, lease, text):
+        if not isinstance(mid, str) or not isinstance(lease, str) or len(lease) != 2 * TOKEN_BYTES:
+            raise Refused()
+        if text is not None and (
+            not isinstance(text, str) or not text.strip() or len(text.encode()) > MAX_REPLY_BYTES
+        ):
+            raise Refused()
+        with self.transaction() as db:
+            changed = db.execute(
+                """UPDATE jobs SET status='submitted',result=?,uid=NULL,
+                digest=NULL,expires=NULL WHERE id=? AND status='leased' AND uid=? AND digest=?
+                AND expires>?""",
+                (text, mid, uid, hashlib.sha256(lease.encode()).digest(), self.clock()),
+            )
+            if not changed.rowcount:
+                raise Refused()
+
+    def pending(self):
+        with self.transaction(write=False) as db:
+            return db.execute(
+                "SELECT * FROM jobs WHERE status='submitted' AND due<=? ORDER BY rowid",
+                (self.clock(),),
+            ).fetchall()
+
+    def defer(self, mid, retry):
+        with self.transaction() as db:
+            db.execute(
+                "UPDATE jobs SET retry=?,due=? WHERE id=? AND status='submitted'",
+                (json.dumps(retry), retry["next"], mid),
+            )
+
+    @staticmethod
+    def _finish(db, mid, status, reason):
+        # Keep only a tombstone so replaying an ingest backlog cannot reassign a terminal job.
+        db.execute(
+            """UPDATE jobs SET status=?,reason=?,payload=NULL,result=NULL,retry=NULL,
+                   uid=NULL,digest=NULL,expires=NULL WHERE id=?""",
+            (status, reason, mid),
+        )
+        # Retain Discord's receipts for diagnostics; completed message bodies are unnecessary.
+        db.execute("UPDATE parts SET body='null' WHERE job=? AND receipt IS NOT NULL", (mid,))
+
+    def finish(self, mid, status, reason=None):
+        with self.transaction() as db:
+            self._finish(db, mid, status, reason)
