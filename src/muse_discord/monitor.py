@@ -12,6 +12,7 @@ MUSE_DISCORD_CONFIG.
 """
 
 import os
+import pwd
 import signal
 import sys
 import threading
@@ -74,7 +75,12 @@ from muse_discord.messaging.sending import MessageSender
 from muse_discord.messaging.typing import TypingIndicators
 from muse_discord.monitor_cli import parse_options
 from muse_discord.monitor_features import NoProactive, NoTelemetry, load_proactive, load_telemetry
-from muse_discord.monitor_health import MonitorHealth, token_rejected_exit
+from muse_discord.monitor_health import (
+    HEARTBEAT_INTERVAL_SECS,
+    MonitorHealth,
+    notify_service,
+    token_rejected_exit,
+)
 from muse_discord.monitor_process import MonitorLock
 from muse_discord.outbox_store import OutboxFiles, OutboxProcessor
 from muse_discord.outgoing_guard import OutgoingGuard, collect_nonces
@@ -1135,7 +1141,15 @@ def main():
     if not _INITIALIZED:
         options = parse_options()
         initialize(options.config, token_override=options.token)
+    worker_uid = None
     if _INSTANCE:
+        worker_uid = (
+            int(os.environ["MUSE_DISCORD_WORKER_UID"])
+            if "MUSE_DISCORD_WORKER_UID" in os.environ
+            else pwd.getpwnam(os.environ["MUSE_DISCORD_WORKER"]).pw_uid
+        )
+        if worker_uid in (0, os.geteuid()):
+            raise PermissionError("worker requires a separate unprivileged UID")
 
         def stop(*_):
             _STOP.set()
@@ -1148,7 +1162,7 @@ def main():
         serve(
             _INSTANCE.runtime / "worker.sock",
             _WORK,
-            int(os.environ["MUSE_DISCORD_WORKER_UID"]),
+            worker_uid,
             _STOP.is_set,
             status["wake"].set,
         )
@@ -1156,14 +1170,22 @@ def main():
         else nullcontext()
     )
     with endpoint:
+        if _INSTANCE:
+            notify_service("READY=1")
         _run_loop(state, inbox, status)
+        if _INSTANCE:
+            notify_service("STOPPING=1")
     _STATE_STORE.save(state)
 
 
 def _run_loop(state, inbox, status):
     scheduler = _rest_scheduler()
     outbox_pass_at = 0.0
+    next_watchdog = 0.0
     while not _STOP.is_set():
+        if _INSTANCE and time.monotonic() >= next_watchdog:
+            notify_service("WATCHDOG=1")
+            next_watchdog = time.monotonic() + HEARTBEAT_INTERVAL_SECS
         if _HEALTH.rejected or status.get("token_rejected"):
             _STATE_STORE.save(state)
             token_rejected_exit(_HEALTH.rejected or "gateway closed with code 4004")

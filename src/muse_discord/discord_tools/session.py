@@ -10,17 +10,24 @@ from typing import Any
 
 from muse_discord.bot_credentials import DEFAULT_TOKEN_FILE, read_token
 from muse_discord.discord_tools.privacy import scrub
+from muse_discord.instance import Instance
 
 
 class ToolSession:
     def __init__(self, package_dir: str):
+        instance = Instance.configured()
+        if instance:
+            package_dir = str(instance.state)
         self.package_dir = package_dir
+        self.token_dir = str(instance.config.parent) if instance else package_dir
         self.generated_dir = os.path.join(package_dir, "generated")
         self.owner_dm_nonces_file = os.path.join(package_dir, "owner_dm_nonces.json")
         self.owner_items_file = os.path.join(package_dir, "owner_items.json")
         self.read_state_file = os.path.join(package_dir, "read-state.sqlite")
-        self.config = os.environ.get("MUSE_DISCORD_CONFIG") or os.path.join(
-            package_dir, "config.yaml"
+        self.config = (
+            str(instance.config)
+            if instance
+            else os.environ.get("MUSE_DISCORD_CONFIG") or os.path.join(package_dir, "config.yaml")
         )
         self.token = ""
         self.api_base = "https://discord.com/api/v10"
@@ -64,7 +71,7 @@ class ToolSession:
         """token_from, in order (an invalid config: the default file)."""
         st = self.settings()
         sources = st.token_sources() if st is not None else [("file", DEFAULT_TOKEN_FILE)]
-        token = read_token(sources, self.package_dir)
+        token = read_token(sources, self.token_dir)
         if not token:
             raise SystemExit("No bot token found in the configured environment variables or files.")
         return token

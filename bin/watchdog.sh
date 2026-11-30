@@ -53,6 +53,10 @@
 #     The previous run's log is kept as <name>.log.1 on each restart.
 
 set -u
+if [ -n "${MUSE_DISCORD_INSTANCE:-}" ]; then
+  echo 'The isolated monitor is supervised by systemd.' >&2
+  exit 1
+fi
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # The package's own Python: bin/install.sh creates .venv with uv and marks
 # it .muse-ok once the packages import there. Every python3 below (and the

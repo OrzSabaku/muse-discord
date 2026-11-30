@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 
 import yaml
 
+from muse_discord.instance import Instance
 from muse_discord.settings.values import SettingsError, _id_str, format_key, normalize
 from muse_discord.storage import atomic_write_text
 
@@ -29,6 +30,9 @@ def _yload(stream):
 
 
 def overlay_path_for(config_path):
+    instance = Instance.configured()
+    if instance and os.path.abspath(config_path) == str(instance.config):
+        return str(instance.state / OVERLAY_NAME)
     return os.path.join(os.path.dirname(os.path.abspath(config_path)), OVERLAY_NAME)
 
 

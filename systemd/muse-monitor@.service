@@ -1,0 +1,33 @@
+[Unit]
+Description=Muse Discord monitor (%i)
+After=network-online.target
+
+[Service]
+Type=notify
+User=muse-mon-%i
+Group=muse-ipc-%i
+WorkingDirectory=/opt/muse-discord
+Environment=MUSE_DISCORD_INSTANCE=%i
+Environment=MUSE_DISCORD_CONFIG=/etc/muse-discord/%i/config.yaml
+Environment=MUSE_DISCORD_WORKER=muse-work-%i
+Environment=MUSE_DISCORD_STATE_DIR=/var/lib/muse-discord-%i
+Environment=MUSE_DISCORD_RUNTIME_DIR=/run/muse-discord-%i
+StateDirectory=muse-discord-%i
+StateDirectoryMode=0700
+RuntimeDirectory=muse-discord-%i
+RuntimeDirectoryMode=0750
+ExecStart=/opt/muse-discord/.venv/bin/python /opt/muse-discord/bin/monitor.py
+UMask=0077
+Restart=on-failure
+RestartPreventExitStatus=3
+RestartSec=5s
+WatchdogSec=10min
+TimeoutStartSec=10min
+TimeoutStopSec=30s
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target
