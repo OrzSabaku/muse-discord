@@ -8,6 +8,7 @@ import secrets
 import time
 from collections.abc import Callable
 
+from muse_discord.snowflakes import first_snowflake
 from muse_discord.storage import atomic_write
 from muse_discord.watches.limits import _ALPHABET, DONE_KEEP_SECS, FIRED_KEEP, VERSION
 
@@ -171,8 +172,7 @@ def new_fire_id(now=None):
     reads like a message id, and passes the outbox's id checks) whose
     low bits are random, so it never names a real message."""
     now = time.time() if now is None else now
-    ms = int(now * 1000) - 1420070400000
-    return str((ms << 22) | secrets.randbits(22) | 1)
+    return str(first_snowflake(now) | secrets.randbits(22) | 1)
 
 
 def note_fired(data, fid, now=None):

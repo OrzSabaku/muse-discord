@@ -9,13 +9,6 @@ def iso(ts):
     return datetime.fromtimestamp(ts, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def snowflake_ts(mid):
-    try:
-        return ((int(mid) >> 22) + 1420070400000) / 1000.0
-    except TypeError, ValueError:
-        return 0.0
-
-
 def zone(name):
     if not name or str(name).upper() == "UTC":
         return UTC

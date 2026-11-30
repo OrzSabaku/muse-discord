@@ -33,7 +33,8 @@ a failure in the PR comment is readable without opening the transcript.
 import re
 from datetime import UTC, datetime
 
-DISCORD_EPOCH_MS = 1420070400000
+from discord.utils import snowflake_time
+
 SNIPPET = 60
 
 
@@ -62,8 +63,8 @@ def _label_id(tr, label):
 
 def _snowflake_secs(mid):
     try:
-        return ((int(mid) >> 22) + DISCORD_EPOCH_MS) / 1000.0
-    except TypeError, ValueError:
+        return snowflake_time(int(mid)).timestamp()
+    except TypeError, ValueError, OverflowError, OSError:
         return None
 
 

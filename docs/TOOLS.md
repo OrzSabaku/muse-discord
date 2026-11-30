@@ -30,16 +30,17 @@ uv run python bin/discord-api.py --for ITEM_ID --nonce NONCE get-avatar CHANNEL_
 
 ## 定期巡回CLI
 
-Gatewayの常駐監視を使わずに巡回する場合は、`patrol.example.yaml` を `patrol.yaml` にコピーし、対象チャンネルIDと許可操作を設定します。設定ファイルはパッケージ直下から読み、プロファイル名で選びます。設定がない場合や不正な場合は実行できません。
+Gatewayの常駐監視を使わずに巡回する場合は、`patrol.example.toml` をパッケージ直下の `patrol.toml` にコピーし、対象チャンネルIDと許可操作を設定します。設定がない場合や、同じチャンネルIDを二度指定した場合は実行できません。試験版の `patrol.yaml` を使っていた場合は、次の形式でプロファイル名・既読DBのパス・チャンネルごとの許可操作を転記してください。
 
-```yaml
-version: 1
-profiles:
-  morning:
-    read_state: patrol-morning.sqlite
-    channels:
-      "200000000000000001": [list-unread, get-messages, reply-message, mark-read]
-      "200000000000000002": [list-unread, get-messages, mark-read]
+```toml
+version = 1
+
+[profiles.morning]
+read_state = "patrol-morning.sqlite"
+
+[profiles.morning.channels]
+"200000000000000001" = ["list-unread", "get-messages", "reply-message", "mark-read"]
+"200000000000000002" = ["list-unread", "get-messages", "mark-read"]
 ```
 
 ```bash
@@ -52,7 +53,7 @@ uv run python bin/discord-patrol.py morning mark-read CHANNEL_ID MESSAGE_ID
 
 `read_state` は必須です。相対パスはパッケージ直下から解決するため、cronの作業ディレクトリには依存しません。親ディレクトリは事前に用意してください。巡回ごとに既読位置を分ける場合は異なるDBパスを指定します。同じパスを指定すると既読位置を共有します。初回の未読取得や明示的な既読更新の動作は、単発CLIと同じです。定期実行の登録や返信内容の判断は、呼び出し側で行います。
 
-`patrol.yaml` は管理者が管理する認可設定です。通常の所有者用CLIのnonce認可を変更するものではありません。巡回CLIを実行できるプロセスは、保存済みのプロファイルを選択できます。プロファイルごとに実行者を分離する機能はありません。設定を書き換えられるプロセスや、Botトークンを直接利用できるプロセスから隔離する仕組みでもありません。実行者を制限する場合は、OSや実行基盤で設定・認証情報・コマンドへのアクセスを管理してください。
+`patrol.toml` は管理者が管理する認可設定です。通常の所有者用CLIのnonce認可を変更するものではありません。巡回CLIを実行できるプロセスは、保存済みのプロファイルを選択できます。プロファイルごとに実行者を分離する機能はありません。設定を書き換えられるプロセスや、Botトークンを直接利用できるプロセスから隔離する仕組みでもありません。実行者を制限する場合は、OSや実行基盤で設定・認証情報・コマンドへのアクセスを管理してください。
 
 ## MCP
 

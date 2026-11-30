@@ -23,7 +23,7 @@ T0 = 1_800_000_000  # epoch seconds of the scenario start
 
 
 def snowflake(secs):
-    return str((int(secs * 1000) - checks.DISCORD_EPOCH_MS) << 22)
+    return str((int(secs * 1000) - 1420070400000) << 22)
 
 
 def iso(secs):

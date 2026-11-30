@@ -20,16 +20,6 @@ API = "https://discord.com/api/v10"
 API_ENV = "MUSE_DISCORD_API_BASE"
 TIMEOUT = 20
 
-# What the bot asks for in a server: View Channel, Send Messages, Send
-# Messages in Threads, Read Message History, Attach Files, Embed Links,
-# Add Reactions, Pin Messages. No administrator, no moderation.
-PERMISSIONS = (
-    (1 << 10) | (1 << 11) | (1 << 38) | (1 << 16) | (1 << 15) | (1 << 14) | (1 << 6) | (1 << 51)
-)
-VIEW_CHANNEL = 1 << 10
-SEND_MESSAGES = 1 << 11
-ADMINISTRATOR = 1 << 3
-
 # Application flags (docs: Application, "Application Flags"). Only the
 # *_LIMITED intent flags can be changed through the API.
 MESSAGE_CONTENT = 1 << 18
@@ -82,15 +72,20 @@ def call(method: str, path: str, token: str, body: Any = None) -> Any:
 def invite_url(app_id):
     """The link that adds the bot to a server (integration_type=0: a
     server install, never a user install)."""
-    q = urllib.parse.urlencode(
-        {
-            "client_id": app_id,
-            "scope": "bot",
-            "permissions": str(PERMISSIONS),
-            "integration_type": "0",
-        }
+    from discord import Permissions
+    from discord.utils import oauth_url
+
+    permissions = Permissions(
+        view_channel=True,
+        send_messages=True,
+        send_messages_in_threads=True,
+        read_message_history=True,
+        attach_files=True,
+        embed_links=True,
+        add_reactions=True,
+        pin_messages=True,
     )
-    return f"https://discord.com/oauth2/authorize?{q}"
+    return oauth_url(int(app_id), permissions=permissions, scopes=("bot",)) + "&integration_type=0"
 
 
 def settings_module():

@@ -3,29 +3,11 @@
 import time
 from http import HTTPStatus
 
+from discord import Permissions
+
 from muse_discord.bot_credentials import read_token
+from muse_discord.discord_permissions import PermissionSnapshot
 from muse_discord.setup import support as C
-
-
-def channel_perms(base, everyone_id, member_roles, bot_id, overwrites):
-    """Discord's permission overwrite rules, for one channel."""
-    if base & C.ADMINISTRATOR:
-        return -1
-    p = base
-    ow = {o.get("id"): o for o in overwrites or []}
-    if everyone_id in ow:
-        p &= ~int(ow[everyone_id].get("deny") or 0)
-        p |= int(ow[everyone_id].get("allow") or 0)
-    deny = allow = 0
-    for rid in member_roles:
-        if rid in ow:
-            deny |= int(ow[rid].get("deny") or 0)
-            allow |= int(ow[rid].get("allow") or 0)
-    p = (p & ~deny) | allow
-    if bot_id in ow:
-        p &= ~int(ow[bot_id].get("deny") or 0)
-        p |= int(ow[bot_id].get("allow") or 0)
-    return p
 
 
 def describe_guild(token, bot_id, g):
@@ -36,18 +18,18 @@ def describe_guild(token, bot_id, g):
     }
     member = C.call("GET", f"/guilds/{gid}/members/{bot_id}", token) or {}
     mine = list(member.get("roles") or [])
-    base = roles.get(gid, 0)
-    for rid in mine:
-        base |= roles.get(rid, 0)
+    snapshot = PermissionSnapshot(gid, roles, g.get("owner_id"))
     read, post, read_only = 0, 0, []
     for ch in C.call("GET", f"/guilds/{gid}/channels", token) or []:
         if ch.get("type") not in (0, 5, 15):  # text, announcement, forum
             continue
-        p = channel_perms(base, gid, mine, bot_id, ch.get("permission_overwrites"))
-        if p != -1 and not p & C.VIEW_CHANNEL:
+        if gid not in roles:  # Missing @everyone: no reliable permission snapshot.
+            continue
+        p = Permissions(snapshot.channel_permissions(bot_id, mine, ch.get("permission_overwrites")))
+        if not p.view_channel:
             continue
         read += 1
-        if p == -1 or p & C.SEND_MESSAGES:
+        if p.send_messages:
             post += 1
         else:
             read_only.append("#" + str(ch.get("name")))

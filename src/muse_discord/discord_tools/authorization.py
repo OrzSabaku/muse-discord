@@ -8,11 +8,12 @@ keep all DMs guarded; capability checks never spend or rewrite the saved nonce.
 import hmac
 import json
 import re
-from typing import Any
+from functools import partial
 
 from muse_discord.discord_tools.session import ToolSession
 
 DM_TYPES = (1, 3)  # DM, group DM
+LOOKUPS = {"resolve-channel", "list-threads"}
 
 
 def _matches(want, got):
@@ -27,7 +28,6 @@ def _for_id(mid):
 class CommandAuthorization:
     def __init__(self, session: ToolSession):
         self.session = session
-        self.binding: dict[str, Any] = {"for": None, "nonce": None, "entry": None, "cmd": None}
 
     def _live_nonce(self, message_id, path=None):
         try:
@@ -49,13 +49,12 @@ class CommandAuthorization:
         e = data.get(message_id) if isinstance(data, dict) else None
         return e if isinstance(e, dict) else {}
 
-    def authorize_command(self, lookup=False):
+    def authorize_command(self, command, mid, got):
         """Refuse unless --for names an open owner-command queue item and
         --nonce is its owner_command_nonce (see the module docstring); for a
         lookup, an open owner DM's owner_dm_nonce does too. Keeps the item's
         record (its channel and the places the owner's own words name) in
-        binding["entry"] for guard_target."""
-        mid, got = self.binding["for"], self.binding["nonce"]
+        the target check returned for this invocation."""
         if not mid or not got:
             raise SystemExit(
                 "Refusing: this subcommand is for an owner's command only. "
@@ -64,17 +63,17 @@ class CommandAuthorization:
             )
         _for_id(mid)
         if _matches(self._live_nonce(mid, self.session.owner_items_file), got):
-            self.binding["entry"] = self._owner_entry(mid)
-            return
-        if lookup and _matches(self._live_nonce(mid), got):
-            self.binding["entry"] = {}
-            return
-        raise SystemExit(
-            f"Refusing: {mid} is not an open owner command, "
-            "or --nonce is not its owner_command_nonce."
-        )
+            entry = self._owner_entry(mid)
+        elif command in LOOKUPS and _matches(self._live_nonce(mid), got):
+            entry = {}
+        else:
+            raise SystemExit(
+                f"Refusing: {mid} is not an open owner command, "
+                "or --nonce is not its owner_command_nonce."
+            )
+        return partial(self.guard_target, command=command, mid=mid, got=got, entry=entry)
 
-    def guard_target(self, cid):
+    def guard_target(self, cid, *, command, mid, got, entry):
         """guard_channel, then: the command acts only in its own channel, or
         in one the owner's own words name, as the monitor resolved them to
         ids when it queued the command (owner_items.json: `channels`, from a
@@ -82,17 +81,14 @@ class CommandAuthorization:
         a channel named bare after "in"/"to"/"into", for `post` only); and
         never in a DM other than its own. Places named only in history or
         in `read` output never count. Ids are compared, nothing else."""
-        ch = self.guard_channel(cid)
-        e = self.binding.get("entry") or {}
-        if cid == str(e.get("channel_id") or ""):
+        ch = self.guard_channel(cid, mid, got)
+        if cid == str(entry.get("channel_id") or ""):
             return
         if isinstance(ch, dict) and ch.get("type") in DM_TYPES:
             raise SystemExit(f"Refusing: {cid} is a DM, and not this command's own.")
-        if cid in (e.get("channels") or []):
+        if cid in (entry.get("channels") or []):
             return
-        if self.binding.get("cmd") in ("post", "send-message") and cid in (
-            e.get("post_channels") or []
-        ):
+        if command in ("post", "send-message") and cid in (entry.get("post_channels") or []):
             return
         raise SystemExit(
             f"Refusing: the owner's own message does not name "
@@ -101,7 +97,7 @@ class CommandAuthorization:
             f"it is not the command's own channel."
         )
 
-    def guard_channel(self, cid):
+    def guard_channel(self, cid, mid, got):
         """Refuse to act in an owner's DM channel unless this run holds that
         DM (see the module docstring). Server channels pass untouched."""
         ch = self.session.api("GET", f"/channels/{cid}")
@@ -113,7 +109,6 @@ class CommandAuthorization:
         # listed is guarded (failing closed).
         if ch.get("type") == 1 and owners is not None and recips and not recips & owners:
             return ch
-        mid, got = self.binding["for"], self.binding["nonce"]
         if not mid or not got:
             raise SystemExit(
                 f"Refusing: {cid} is an owner's DM. Only a run handed that DM "

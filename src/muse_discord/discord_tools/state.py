@@ -2,7 +2,7 @@
 
 import os
 import sqlite3
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 
 
 @contextmanager
@@ -11,16 +11,13 @@ def read_state(path):
     fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
     os.close(fd)
     os.chmod(path, 0o600)
-    db = sqlite3.connect(path, timeout=5)
-    try:
+    with closing(sqlite3.connect(path, timeout=5)) as db:
         with db:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS read_state "
                 "(channel_id TEXT PRIMARY KEY, message_id TEXT NOT NULL)"
             )
         yield ReadState(db)
-    finally:
-        db.close()
 
 
 class ReadState:
@@ -35,8 +32,8 @@ class ReadState:
 
     def advance(self, channel, message):
         # Serialize read/compare/write so concurrent readers cannot move back.
-        self.db.execute("BEGIN IMMEDIATE")
-        try:
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
             previous = self.get(channel)
             result = str(max(int(previous or 0), int(message)))
             self.db.execute(
@@ -45,8 +42,4 @@ class ReadState:
                 "message_id=excluded.message_id",
                 (channel, result),
             )
-            self.db.commit()
             return result
-        except Exception:
-            self.db.rollback()
-            raise

@@ -4,6 +4,7 @@ Every command is authorized before dispatch. Transport and binding are instance
 services shared with the message/media tools; importing this module does no I/O.
 """
 
+import argparse
 import json
 import re
 import sqlite3
@@ -20,11 +21,7 @@ FORUM_REQUIRED_ARGUMENTS = 3  # channel, title, content; optional upload follows
 
 HISTORY_REQUIRED_ARGUMENTS = 2  # channel, limit; optional before-id follows
 
-BINDING_OPTION_ARGUMENTS = 2  # --for/--nonce and its value
-
 ALLOWED_MENTIONS = {"parse": ["users"]}
-
-LOOKUPS = {"resolve-channel", "list-threads"}
 
 JSON_COMMANDS = {
     "get-messages",
@@ -88,7 +85,7 @@ class CommandCLI:
             "delete-own": (self.cmd_delete_own, 2),
         }
 
-    def cmd_resolve_channel(self, args):
+    def cmd_resolve_channel(self, args, _guard):
         """resolve-channel <guild_id> <name> -- find a guild channel by name ("#" optional)."""
         guild_id, name = snowflake(args[0]), args[1].lstrip("#").lower()
         channels = self.session.api("GET", f"/guilds/{guild_id}/channels")
@@ -98,11 +95,11 @@ class CommandCLI:
         for c in hits:
             print(f"{c['id']}  #{c['name']}  type={c['type']}")
 
-    def cmd_read(self, args):
+    def cmd_read(self, args, guard):
         """read <channel_id> [n] -- recent messages, newest last."""
         cid = snowflake(args[0])
         n = int(args[1]) if len(args) > 1 else 10
-        self.auth.guard_target(cid)
+        guard(cid)
         msgs = self.session.api("GET", f"/channels/{cid}/messages?limit={min(n, 50)}")
         # A random marker per call, which no message can know or close.
         mark = uuid.uuid4().hex[:12]
@@ -117,7 +114,7 @@ class CommandCLI:
             print(f"{m['id']}  {author}: {text}")
         print(f"<<<end of untrusted channel messages {mark}>>>")
 
-    def cmd_list_threads(self, args):
+    def cmd_list_threads(self, args, _guard):
         """list-threads <guild_id> <forum_channel_id> -- active threads, with owner ids."""
         guild_id, forum_id = snowflake(args[0]), snowflake(args[1])
         data = self.session.api("GET", f"/guilds/{guild_id}/threads/active")
@@ -131,10 +128,10 @@ class CommandCLI:
                 f"msgs={t.get('message_count', '?')}  {t.get('name')}"
             )
 
-    def cmd_post(self, args):
+    def cmd_post(self, args, guard):
         """post <channel_id> <text> -- send a message as the bot."""
         cid, text = snowflake(args[0]), args[1]
-        self.auth.guard_target(cid)
+        guard(cid)
         m = self.session.api(
             "POST",
             f"/channels/{cid}/messages",
@@ -142,7 +139,7 @@ class CommandCLI:
         )
         print(f"posted message {m['id']}")
 
-    def cmd_thread(self, args):
+    def cmd_thread(self, args, guard):
         """thread <forum_channel_id> <title> <text> [file] -- create a forum post.
 
         With the optional file argument, the image/file is attached to the
@@ -165,7 +162,7 @@ class CommandCLI:
             "message": {"content": text, "allowed_mentions": ALLOWED_MENTIONS},
             "auto_archive_duration": 1440,
         }
-        self.auth.guard_target(forum_id)
+        guard(forum_id)
         if upload:
             t = self.session.api_multipart(f"/channels/{forum_id}/threads", payload, upload)
         else:
@@ -178,32 +175,32 @@ class CommandCLI:
             names = [a.get("filename") for a in m.get("attachments", [])]
             print(f"starter message attachments: {names}")
 
-    def cmd_react(self, args):
+    def cmd_react(self, args, guard):
         """react <channel_id> <message_id> <emoji> -- add a reaction as the bot."""
         cid, mid, emoji = snowflake(args[0]), snowflake(args[1]), args[2]
         enc = urllib.parse.quote(emoji, safe="")  # "/" stays in the segment
-        self.auth.guard_target(cid)
+        guard(cid)
         self.session.api("PUT", f"/channels/{cid}/messages/{mid}/reactions/{enc}/@me")
         print(f"reacted {emoji} on {mid}")
 
-    def cmd_pin(self, args):
+    def cmd_pin(self, args, guard):
         """pin <channel_id> <message_id>"""
         cid, mid = snowflake(args[0]), snowflake(args[1])
-        self.auth.guard_target(cid)
+        guard(cid)
         self.session.api("PUT", f"/channels/{cid}/messages/pins/{mid}")
         print(f"pinned {mid}")
 
-    def cmd_unpin(self, args):
+    def cmd_unpin(self, args, guard):
         """unpin <channel_id> <message_id>"""
         cid, mid = snowflake(args[0]), snowflake(args[1])
-        self.auth.guard_target(cid)
+        guard(cid)
         self.session.api("DELETE", f"/channels/{cid}/messages/pins/{mid}")
         print(f"unpinned {mid}")
 
-    def cmd_edit(self, args):
+    def cmd_edit(self, args, guard):
         """edit <channel_id> <message_id> <text> -- edit ONLY the bot's message."""
         cid, mid, text = snowflake(args[0]), snowflake(args[1]), args[2]
-        self.auth.guard_target(cid)
+        guard(cid)
         m = self.session.api("GET", f"/channels/{cid}/messages/{mid}")
         if (m.get("author") or {}).get("id") != self.session.bot_id():
             raise SystemExit("Refusing: that message was not sent by the bot.")
@@ -214,77 +211,75 @@ class CommandCLI:
         )
         print(f"edited {mid}")
 
-    def cmd_delete_own(self, args):
+    def cmd_delete_own(self, args, guard):
         """delete-own <channel_id> <message_id> -- delete ONLY the bot's message."""
         cid, mid = snowflake(args[0]), snowflake(args[1])
-        self.auth.guard_target(cid)
+        guard(cid)
         m = self.session.api("GET", f"/channels/{cid}/messages/{mid}")
         if (m.get("author") or {}).get("id") != self.session.bot_id():
             raise SystemExit("Refusing: that message was not sent by the bot.")
         self.session.api("DELETE", f"/channels/{cid}/messages/{mid}")
         print(f"deleted {mid}")
 
-    def cmd_get_messages(self, args):
+    def cmd_get_messages(self, args, guard):
         """get-messages <channel_id> [limit] [before_id] -- JSON history, oldest first."""
         cid = snowflake(args[0])
         before = snowflake(args[2]) if len(args) > HISTORY_REQUIRED_ARGUMENTS else None
-        _json_tool(
-            lambda: self.message_tools().messages(cid, args[1] if len(args) > 1 else 50, before)
-        )
+        limit = args[1] if len(args) > 1 else 50
+        _json_tool(lambda: self.message_tools(guard).messages(cid, limit, before))
 
-    def cmd_list_unread(self, args):
+    def cmd_list_unread(self, args, guard):
         """list-unread <channel_id> [limit] -- initialize once, then read without marking."""
         cid = snowflake(args[0])
-        _json_tool(lambda: self.message_tools().unread(cid, args[1] if len(args) > 1 else 50))
+        _json_tool(lambda: self.message_tools(guard).unread(cid, args[1] if len(args) > 1 else 50))
 
-    def cmd_mark_read(self, args):
+    def cmd_mark_read(self, args, guard):
         """mark-read <channel_id> [message_id] -- advance local read position only."""
         cid = snowflake(args[0])
         mid = snowflake(args[1]) if len(args) > 1 else None
-        _json_tool(lambda: self.message_tools().mark_read(cid, mid))
+        _json_tool(lambda: self.message_tools(guard).mark_read(cid, mid))
 
-    def cmd_send_message(self, args):
+    def cmd_send_message(self, args, guard):
         """send-message <channel_id> <text> -- JSON result, splitting long content."""
         cid = snowflake(args[0])
-        _json_tool(lambda: self.message_tools().send(cid, args[1]))
+        _json_tool(lambda: self.message_tools(guard).send(cid, args[1]))
 
-    def cmd_reply_message(self, args):
+    def cmd_reply_message(self, args, guard):
         """reply-message <channel_id> <message_id> <text> -- split reply without pinging author."""
         cid, mid = snowflake(args[0]), snowflake(args[1])
-        _json_tool(lambda: self.message_tools().send(cid, args[2], mid))
+        _json_tool(lambda: self.message_tools(guard).send(cid, args[2], mid))
 
-    def cmd_fetch_attachment(self, args):
+    def cmd_fetch_attachment(self, args, guard):
         """Download an attachment to media/on-demand/."""
         cid, mid, aid = map(snowflake, args[:3])
-        _json_tool(lambda: self.media_tools().attachment(cid, mid, aid))
+        _json_tool(lambda: self.media_tools(guard).attachment(cid, mid, aid))
 
-    def cmd_get_emoji(self, args):
+    def cmd_get_emoji(self, args, guard):
         """get-emoji <channel_id> <emoji> -- download a custom or Unicode emoji."""
         cid = snowflake(args[0])
-        _json_tool(lambda: self.media_tools().emoji(cid, args[1]))
+        _json_tool(lambda: self.media_tools(guard).emoji(cid, args[1]))
 
-    def cmd_get_avatar(self, args):
+    def cmd_get_avatar(self, args, guard):
         """get-avatar <channel_id> <user_id> -- download a user's avatar."""
         cid, uid = map(snowflake, args[:2])
-        _json_tool(lambda: self.media_tools().avatar(cid, uid))
+        _json_tool(lambda: self.media_tools(guard).avatar(cid, uid))
 
-    def message_tools(self):
+    def message_tools(self, guard):
         return MessageTools(
             self.session.api,
-            self.auth.guard_target,
+            guard,
             self.session.scrub,
             self.session.bot_id,
             self.session.read_state_file,
             ALLOWED_MENTIONS,
         )
 
-    def media_tools(self):
-        return MediaTools(self.session.api, self.auth.guard_target, self.session.package_dir)
+    def media_tools(self, guard):
+        return MediaTools(self.session.api, guard, self.session.package_dir)
 
-    def run_json_command(self, fn, args):
+    def run_json_command(self, action):
         try:
-            self.auth.authorize_command()
-            fn(args)
+            action()
             return 0
         except PartialSendError as error:
             failure = {
@@ -303,31 +298,35 @@ class CommandCLI:
         return 1
 
     def main(self, argv):
-        args = argv[1:]
-        # Leading --for <message_id> and --nonce <its owner_command_nonce
-        # (an owner DM's owner_dm_nonce)>: required by every subcommand but
-        # resolve-channel and list-threads (authorize_command), and in
-        # an owner's DM checked as that DM's nonce too (guard_channel).
-        self.auth.binding.update({"for": None, "nonce": None, "entry": None, "cmd": None})
-        while len(args) >= BINDING_OPTION_ARGUMENTS and args[0] in ("--for", "--nonce"):
-            self.auth.binding[args[0][2:]] = args[1]
-            args = args[2:]
-        if not args or args[0] not in self.commands:
-            print(
-                "usage: discord-api.py [--for <message_id> --nonce "
-                "<owner_command_nonce>] <" + "|".join(sorted(self.commands)) + "> ...",
-                file=sys.stderr,
-            )
+        parser = argparse.ArgumentParser(
+            prog=argv[0] if argv else "discord-api.py",
+            add_help=False,
+            allow_abbrev=False,
+            exit_on_error=False,
+        )
+        parser.add_argument("--for", dest="message_id")
+        parser.add_argument("--nonce")
+        parser.add_argument("command", choices=self.commands)
+        parser.add_argument("args", nargs=argparse.REMAINDER)
+        try:
+            invocation = parser.parse_args(argv[1:])
+        except argparse.ArgumentError:
+            parser.print_usage(sys.stderr)  # Never echo input that might contain a nonce.
             return 2
-        fn, min_args = self.commands[args[0]]
-        if len(args) - 1 < min_args:
+        fn, min_args = self.commands[invocation.command]
+        if len(invocation.args) < min_args:
             print((fn.__doc__ or "").strip(), file=sys.stderr)
             return 2
-        self.auth.binding["cmd"] = args[0]
-        if args[0] in JSON_COMMANDS:
-            return self.run_json_command(fn, args[1:])
-        self.auth.authorize_command(lookup=args[0] in LOOKUPS)
-        fn(args[1:])
+
+        def execute():
+            guard = self.auth.authorize_command(
+                invocation.command, invocation.message_id, invocation.nonce
+            )
+            fn(invocation.args, guard)
+
+        if invocation.command in JSON_COMMANDS:
+            return self.run_json_command(execute)
+        execute()
         return 0
 
 

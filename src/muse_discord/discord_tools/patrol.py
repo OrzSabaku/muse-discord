@@ -1,15 +1,16 @@
 """Saved patrol grants, independent of Gateway owner-command capabilities.
 
-The administrator controls patrol.yaml alongside the bot configuration and
+The administrator controls patrol.toml alongside the bot configuration and
 credentials. This is a local trust boundary, not isolation from a process that
 can rewrite those files or access the bot token directly.
 """
 
 import sys
+import tomllib
+from functools import partial
 from pathlib import Path
 from typing import Annotated, Literal
 
-import yaml
 from pydantic import BaseModel, ConfigDict, Field, StrictStr, ValidationError
 
 from .cli import CommandCLI
@@ -19,15 +20,6 @@ Operation = Literal["get-messages", "list-unread", "reply-message", "send-messag
 ChannelId = Annotated[StrictStr, Field(pattern=r"^[1-9][0-9]{16,19}$")]
 MIN_PATROL_ARGV = 3  # executable, profile, command
 GUILD_MESSAGE_TYPES = {0, 5, 10, 11, 12}  # text, announcement, and guild threads
-
-
-class _PatrolLoader(yaml.SafeLoader):
-    def construct_mapping(self, node, deep=False):
-        mapping = super().construct_mapping(node, deep=deep)
-        # SafeLoader flattens YAML merges into node.value before building the dict.
-        if len(mapping) != len(node.value):
-            raise yaml.YAMLError("Duplicate key in patrol configuration.")
-        return mapping
 
 
 class PatrolGrant(BaseModel):
@@ -51,17 +43,17 @@ class PatrolAuthorization:
     def __init__(self, session: ToolSession, grant: PatrolGrant):
         self.session = session
         self.grant = grant
-        self.binding = {"for": None, "nonce": None, "entry": None, "cmd": None}
 
-    def authorize_command(self, lookup=False):
+    def authorize_command(self, command, mid, nonce):
         """Shared dispatch hook: authorize against the saved patrol grant."""
-        if self.binding["for"] is not None or self.binding["nonce"] is not None:
+        if mid is not None or nonce is not None:
             raise SystemExit("Refusing: patrol cannot use owner-command bindings.")
-        if not any(self.binding["cmd"] in ops for ops in self.grant.channels.values()):
+        if not any(command in ops for ops in self.grant.channels.values()):
             raise SystemExit("Refusing: operation is not granted to this patrol.")
+        return partial(self.guard_target, command)
 
-    def guard_target(self, cid):
-        if self.binding["cmd"] not in self.grant.channels.get(cid, []):
+    def guard_target(self, command, cid):
+        if command not in self.grant.channels.get(cid, []):
             raise SystemExit("Refusing: patrol operation is not granted in this channel.")
         channel = self.session.api("GET", f"/channels/{cid}")
         # Positively identify a guild message channel; malformed responses and
@@ -77,11 +69,10 @@ class PatrolAuthorization:
 
 def create_patrol_cli(package_dir: str, profile: str) -> CommandCLI:
     try:
-        config = PatrolConfig.model_validate(
-            yaml.load((Path(package_dir) / "patrol.yaml").read_text(), Loader=_PatrolLoader)
-        )
+        with (Path(package_dir) / "patrol.toml").open("rb") as source:
+            config = PatrolConfig.model_validate(tomllib.load(source))
         grant = config.profiles[profile]
-    except OSError, UnicodeError, yaml.YAMLError, ValidationError, KeyError:
+    except OSError, UnicodeError, tomllib.TOMLDecodeError, ValidationError, KeyError:
         raise SystemExit(
             "Refusing: patrol configuration or profile is unavailable or invalid."
         ) from None

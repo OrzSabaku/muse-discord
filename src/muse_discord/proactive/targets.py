@@ -11,8 +11,9 @@ from muse_discord.proactive.model import (
     ProactiveContext,
 )
 from muse_discord.proactive.store import ProactiveStore
-from muse_discord.proactive.timing import in_quiet, parse_hours, snowflake_ts, zone
+from muse_discord.proactive.timing import in_quiet, parse_hours, zone
 from muse_discord.reply_protocol import is_snowflake
+from muse_discord.snowflakes import snowflake_ts
 
 
 class TargetPolicy:

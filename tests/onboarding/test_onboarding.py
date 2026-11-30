@@ -19,12 +19,14 @@ import sys
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "_lib"))
 from common import MUT_DIR, scratch  # noqa: E402
 
 from muse_discord.message_ledger import ledger_code  # noqa: E402 (source path bootstrap)
+from muse_discord.setup.invite import describe_guild  # noqa: E402
 
 BOT_ID = "1300000000000000001"
 OWNER_ID = "1100000000000000001"
@@ -147,6 +149,33 @@ def load_ms(pkg):
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+class InviteAccess(unittest.TestCase):
+    def test_report_counts_only_visible_channels_and_honors_member_overwrite(self):
+        guild = {"id": "100", "name": "test"}
+        roles = [{"id": "100", "permissions": "1024"}, {"id": "200", "permissions": "2048"}]
+        channels = [
+            {"name": "writable", "type": 0},
+            {
+                "name": "announcements",
+                "type": 5,
+                "permission_overwrites": [{"type": 1, "id": BOT_ID, "deny": "2048", "allow": "0"}],
+            },
+            {
+                "name": "hidden",
+                "type": 0,
+                "permission_overwrites": [{"type": 0, "id": "100", "deny": "1024", "allow": "0"}],
+            },
+        ]
+        with patch(
+            "muse_discord.setup.support.call", side_effect=[roles, {"roles": ["200"]}, channels]
+        ):
+            report = describe_guild("test-token", BOT_ID, guild)
+        self.assertEqual(
+            (report["can_read"], report["can_post"], report["read_only"]),
+            (2, 1, ["#announcements"]),
+        )
 
 
 class ConnectDiscord(unittest.TestCase):

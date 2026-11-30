@@ -5,7 +5,7 @@ import json
 import os
 import uuid
 
-from muse_discord.storage import atomic_write
+from muse_discord.storage import atomic_write, read_json
 from muse_discord.usage_stats.limits import _UUID_RE, MAX_WAKES_BYTES
 
 
@@ -15,12 +15,7 @@ def atomic_write_json(path, obj):
 
 def load_file(path):
     """telemetry.json as a dict (a missing or unreadable file: empty)."""
-    try:
-        with open(path) as f:
-            d = json.load(f)
-        return d if isinstance(d, dict) else {}
-    except OSError, ValueError:
-        return {}
+    return read_json(path) or {}
 
 
 def read_install_id(path, create=True):

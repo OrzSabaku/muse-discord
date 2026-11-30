@@ -13,7 +13,8 @@ from muse_discord.message_models import Speaker
 from muse_discord.proactive.model import DAY, FIELD, KIND, MAX_PER_SLOT, SLOT_SECS, ProactiveContext
 from muse_discord.proactive.store import ProactiveStore
 from muse_discord.proactive.targets import TargetPolicy
-from muse_discord.proactive.timing import iso, snowflake_ts, zone
+from muse_discord.proactive.timing import iso, zone
+from muse_discord.snowflakes import snowflake_ts
 
 
 @dataclass

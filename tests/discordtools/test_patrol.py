@@ -10,8 +10,6 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import yaml
-
 ROOT = Path(os.environ.get("MUT_DIR", Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(ROOT / "src"))
 from muse_discord.discord_tools.cli import JSON_COMMANDS, CommandCLI  # noqa: E402
@@ -24,6 +22,18 @@ OTHER = "200000000000000002"
 ITEM = "300000000000000001"
 BOT = "100000000000000001"
 ALL_OPERATIONS = ["list-unread", "get-messages", "reply-message", "send-message", "mark-read"]
+CONFIG = f"""\
+version = 1
+[profiles.morning]
+read_state = "patrol-morning.sqlite"
+[profiles.morning.channels]
+"{CHANNEL}" = {json.dumps(ALL_OPERATIONS)}
+"{OTHER}" = ["get-messages"]
+[profiles.evening]
+read_state = "patrol-evening.sqlite"
+[profiles.evening.channels]
+"{CHANNEL}" = ["list-unread", "mark-read"]
+"""
 
 
 class Patrol(unittest.TestCase):
@@ -31,28 +41,13 @@ class Patrol(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
-        self.config = {
-            "version": 1,
-            "profiles": {
-                "morning": {
-                    "read_state": "patrol-morning.sqlite",
-                    "channels": {CHANNEL: ALL_OPERATIONS, OTHER: ["get-messages"]},
-                },
-                "evening": {
-                    "read_state": "patrol-evening.sqlite",
-                    "channels": {CHANNEL: ["list-unread", "mark-read"]},
-                },
-            },
-        }
+        self.config_path = self.root / "patrol.toml"
+        self.config_path.write_text(CONFIG)
         self.channel = {"id": CHANNEL, "guild_id": "500000000000000001", "type": 0}
         self.calls = []
         self.addCleanup(patch.stopall)
         patch.object(ToolSession, "load_token", return_value="test-token").start()
         patch.object(ToolSession, "api", side_effect=self.api).start()
-        self.save()
-
-    def save(self):
-        (self.root / "patrol.yaml").write_text(yaml.safe_dump(self.config))
 
     def api(self, method, path, data=None):
         self.calls.append((method, path, data))
@@ -164,37 +159,24 @@ class Patrol(unittest.TestCase):
     def test_missing_unknown_or_malformed_configuration_never_reads_credentials(self):
         invalid = [
             "[broken",
-            "null",
-            "version: 2\nprofiles: {}",
-            yaml.safe_dump({**self.config, "unexpected": True}),
-            f"""\
-version: 1
-profiles:
-  morning:
-    read_state: patrol.sqlite
-    channels:
-      '{CHANNEL}': [get-messages]
-      '{CHANNEL}': [get-messages, send-message]
-""",
+            CONFIG.replace("version = 1", "version = 2"),
+            "unexpected = true\n" + CONFIG,
+            CONFIG.replace('"patrol-morning.sqlite"', '""'),
+            CONFIG.replace('"patrol-morning.sqlite"', "42"),
+            CONFIG.replace('"get-messages"', '"delete-own"'),
+            CONFIG.replace('["get-messages"]', "[]"),
+            CONFIG.replace(OTHER, "not-an-id"),
+            'version = 1\n[profiles.morning]\nread_state = "state.sqlite"\nchannels = {}',
+            CONFIG.replace('["get-messages"]', f'["get-messages"]\n"{OTHER}" = ["send-message"]'),
         ]
-        for field, value in [
-            ("channels", {CHANNEL: ["delete-own"]}),
-            ("channels", {CHANNEL: []}),
-            ("channels", {}),
-            ("channels", {"not-an-id": ["get-messages"]}),
-            ("read_state", ""),
-            ("read_state", None),
-        ]:
-            profile = {**self.config["profiles"]["morning"], field: value}
-            invalid.append(yaml.safe_dump({"version": 1, "profiles": {"morning": profile}}))
         with patch.object(ToolSession, "load_token") as token:
             with self.assertRaises(SystemExit):
                 create_patrol_cli(str(self.root), "unknown")
             for contents in invalid:
-                (self.root / "patrol.yaml").write_text(contents)
+                self.config_path.write_text(contents)
                 with self.subTest(contents=contents), self.assertRaises(SystemExit):
                     create_patrol_cli(str(self.root), "morning")
-            (self.root / "patrol.yaml").unlink()
+            self.config_path.unlink()
             with self.assertRaises(SystemExit):
                 create_patrol_cli(str(self.root), "morning")
             token.assert_not_called()
