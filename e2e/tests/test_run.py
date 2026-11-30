@@ -423,9 +423,14 @@ class DriverTransport(unittest.IsolatedAsyncioTestCase):
                 netrc.write_text("default login irrelevant password unused\n")
                 netrc.chmod(0o600)
                 env = {"HOME": temp, "NETRC": str(netrc), "http_proxy": str(proxy.make_url("/"))}
-                for bypass, expected in [("127.0.0.1", "origin"), ("", "proxy")]:
+                for bypass, expected in [
+                    ("127.0.0.1", "origin"),
+                    (f"127.0.0.1:{origin.port}", "origin"),
+                    (f"127.0.0.1:{proxy.port}", "proxy"),
+                    ("", "proxy"),
+                ]:
                     with (
-                        self.subTest(expected=expected),
+                        self.subTest(bypass=bypass),
                         patch.dict(os.environ, {**env, "no_proxy": bypass}, clear=True),
                     ):
                         _, _, raw = await bot._exchange("GET", "/users/@me", None, None)
@@ -450,7 +455,10 @@ class DriverTransport(unittest.IsolatedAsyncioTestCase):
                 file = Path(temp) / "test.png"
                 blob = b"\x89PNG\x00\xff\r\n"
                 file.write_bytes(blob)
-                status, _, raw = await bot._exchange("POST", "/messages", {"content": "hi"}, [file])
+                with patch.object(discord_rest, "proxy_bypass", return_value=True):
+                    status, _, raw = await bot._exchange(
+                        "POST", "/messages", {"content": "hi"}, [file]
+                    )
         self.assertEqual(status, 200)
         expected = {"payload": {"content": "hi"}, "file": blob.hex(), "filename": "test.png"}
         self.assertEqual(json.loads(raw), expected)

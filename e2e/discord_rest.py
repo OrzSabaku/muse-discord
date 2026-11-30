@@ -68,7 +68,7 @@ class Bot:
         # aiohttp's trust_env also imports origin credentials from .netrc.
         # Consult only the proxy settings so Bot is the sole origin auth.
         url = urlsplit(self.api)
-        proxy = None if proxy_bypass(url.hostname or "") else getproxies().get(url.scheme)
+        proxy = None if proxy_bypass(url.netloc) else getproxies().get(url.scheme)
         form = None
         if files:
             form = aiohttp.FormData()
