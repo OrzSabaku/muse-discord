@@ -7,7 +7,8 @@ from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 from muse_discord.work_delivery import JournaledParts, OutcomeUnknown
-from muse_discord.work_store import Refused, WorkStore
+from muse_discord.work_packet import MAX_PACKET, assignment_response, encode
+from muse_discord.work_store import LEASE_SECONDS, Refused, WorkStore
 
 
 class Assignment(unittest.TestCase):
@@ -24,7 +25,8 @@ class Assignment(unittest.TestCase):
         with ThreadPoolExecutor(2) as pool:
             leases = list(pool.map(self.store.claim, [10, 10]))
         (old,) = [x for x in leases if x]
-        self.now += 600
+        self.assertEqual(old["expires"], self.now + LEASE_SECONDS)
+        self.now = old["expires"]
         with self.assertRaises(Refused):
             self.store.submit(10, "123", old["lease"], "late")
         new = self.store.claim(11)
@@ -39,6 +41,46 @@ class Assignment(unittest.TestCase):
         self.assertIsNone(WorkStore(self.path).claim(10))
         self.store.finish("123", "done")
         self.assertEqual(self.store.edit(add=[self.q]), 0)
+
+    def test_oversize_context_is_reduced_before_leasing(self):
+        self.store.finish("123", "done")
+        self.store.edit(
+            add=[
+                {
+                    **self.q,
+                    "message_id": "124",
+                    "history": ["あ" * (MAX_PACKET // 3)],
+                    "burst_fragments": [{"content": "recent"}],
+                }
+            ]
+        )
+        assignment = self.store.claim(10)
+        context = assignment["context"]
+        self.assertLessEqual(len(encode(assignment_response(assignment))), MAX_PACKET)
+        self.assertEqual(context["omitted"], ["history"])
+        self.assertNotIn("history", context)
+        self.assertEqual(context["content"], "hello")
+        self.assertEqual(context["burst_fragments"], [{"content": "recent"}])
+        self.store.submit(10, "124", assignment["lease"], "answer")
+
+    def test_oversize_body_is_not_reissued_or_left_blocking_next_claim(self):
+        self.store.finish("123", "done")
+        self.store.edit(
+            add=[
+                {**self.q, "message_id": "124", "content": "x" * MAX_PACKET},
+                {**self.q, "message_id": "125"},
+            ]
+        )
+        lease = self.store.claim(10)
+        self.assertEqual(lease["id"], "125")
+        with self.store.transaction(write=False) as db:
+            self.assertEqual(
+                tuple(db.execute("SELECT status,digest FROM jobs WHERE id='124'").fetchone()),
+                ("rejected", None),
+            )
+        self.store.submit(10, "125", lease["lease"], None)
+        self.now += LEASE_SECONDS
+        self.assertIsNone(self.store.claim(10))
 
     def test_restart_skips_confirmed_part_and_preserves_original_nonce_and_deadline(self):
         sender = Mock()

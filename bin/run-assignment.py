@@ -5,16 +5,22 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from muse_discord.work_socket import MAX_PACKET, exchange
+
+# Allow the full systemd worker timeout plus time to submit the result.
+MIN_LEASE_REMAINING = 9 * 60 + 10
 
 
 def main(socket_path, command):
     assignment = json.loads((Path(os.environ["CREDENTIALS_DIRECTORY"]) / "assignment").read_bytes())
     if assignment is None:
         return 0
+    if assignment["expires"] - time.time() < MIN_LEASE_REMAINING:
+        return 1
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
         assert process.stdin and process.stdout
         process.stdin.write(json.dumps(assignment["context"]).encode())

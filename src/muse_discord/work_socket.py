@@ -9,9 +9,9 @@ import struct
 import threading
 from contextlib import contextmanager, suppress
 
+from muse_discord.work_packet import MAX_PACKET, assignment_response, encode
 from muse_discord.work_store import Refused
 
-MAX_PACKET = 128 * 1024
 IO_TIMEOUT = 2
 
 
@@ -23,7 +23,7 @@ def receive(conn):
 
 
 def send(conn, obj):
-    data = json.dumps(obj, ensure_ascii=False).encode()
+    data = encode(obj)
     if len(data) > MAX_PACKET or conn.send(data) != len(data):
         raise Refused()
 
@@ -65,7 +65,7 @@ def serve(path, store, worker_uid, stopping, wake):
                 if stopping() or not isinstance(req, dict):
                     raise Refused()
                 if uid == os.geteuid() and req == {"op": "claim"}:
-                    send(conn, {"ok": True, "assignment": store.claim(worker_uid)})
+                    send(conn, assignment_response(store.claim(worker_uid)))
                 elif (
                     uid == worker_uid
                     and set(req) == {"op", "id", "lease", "text"}

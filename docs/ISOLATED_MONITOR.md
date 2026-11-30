@@ -28,6 +28,10 @@
 
 タイマーは同じインスタンスのワーカーを同時に二つ起動しません。ワーカー起動前に `muse-claim@demo.service` がモニター権限で依頼を1件確保し、systemdが `LoadCredential=` でその割り当てだけを渡します。設定したワーカーUIDとソケットの接続元UIDが一致し、提出時にリースが有効な場合だけ結果を受理します。割り当てを引数、ログ、ワーカー間で共有するファイルに載せないでください。
 
+リースは依頼を確保してから10分間です。ワーカーサービスの実行上限は9分で、起動時に9分10秒以上残っている場合だけアダプターを実行します。資格情報の受け渡しなどで起動が遅れた場合は実行せず、期限切れ後に再配布します。結果提出前にワーカーが停止した場合も再配布するため、モデルの実行回数が必ず1回になるわけではありません。
+
+割り当ての応答には128 KiBの上限があります。超過時は履歴（`history`）、連投の断片（`burst_fragments`）、返信元（`reply_to`）の順に必要な分だけ項目を省き、項目名を `context.omitted` に記録します。本文 `content` は切り詰めません。省略後も収まらない依頼は `rejected` として記録し、次の依頼を割り当てます。
+
 ## 切り替えと復旧
 
 隔離モードでは、Discord側の設定値とUndo履歴を `settings.sqlite` の同じトランザクションで更新します。従来の設定値と履歴を引き継ぐには、**初回起動前に** `config.discord.yaml` を専用データディレクトリへコピーします。モニターは新規DBを作るときだけ読み込み、以後はDBを使います。管理者が編集する `config.yaml` の形式は変わりません。
@@ -40,6 +44,16 @@
 sqlite3 -readonly /var/lib/muse-discord-demo/work.sqlite \
   "SELECT channel,id,reason FROM jobs WHERE status='unknown';"
 ```
+
+`unknown` の未確認の投稿本文には自動削除期限がありません。対象チャンネルで送信の有無を確認するまでを保持期間の目安とし、確認後は次のSQLでその依頼の本文だけを消せます。`123456789` は上で確認した依頼IDに置き換えてください。`jobs` の行や送信記録は削除しないでください。依頼を再配布しないために使います。
+
+```sh
+sqlite3 /var/lib/muse-discord-demo/work.sqlite \
+  "UPDATE parts SET body='null' WHERE receipt IS NULL AND job IN
+   (SELECT id FROM jobs WHERE status='unknown' AND id='123456789');"
+```
+
+この操作は現行DBの本文欄を空にします。バックアップの保持期間は別途管理してください。
 
 トークンを拒否されたときは終了コード3で停止し、systemdは自動再起動しません。トークンを直して `systemctl restart muse-monitor@demo` で再開してください。通常の停止には `systemctl stop muse-worker@demo.timer muse-worker@demo.service muse-monitor@demo.service` を使います。
 

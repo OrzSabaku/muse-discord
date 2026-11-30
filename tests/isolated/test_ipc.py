@@ -31,13 +31,15 @@ class Boundary(unittest.TestCase):
                 self.skipTest("requires Linux user namespaces with two mapped UIDs or root")
             subprocess.run([*command, sys.executable, __file__], check=True, timeout=30)
             return
-        with tempfile.TemporaryDirectory() as temp:
+        # Both test UIDs must be able to traverse the parent (TMPDIR can be private).
+        with tempfile.TemporaryDirectory(dir="/tmp") as temp:
             root = Path(temp)
             state = root / "state"
             state.mkdir(mode=0o700)
             (state / "token").write_text("dummy")
             code = root / "worker.py"
             code.write_text("# immutable code")
+            code.chmod(0o644)
             root.chmod(0o755)
             store = WorkStore(state / "work.sqlite")
             store.edit(add=[{"message_id": "101", "channel_id": "201", "kind": "mention"}])
