@@ -21,6 +21,15 @@ MIN_PATROL_ARGV = 3  # executable, profile, command
 GUILD_MESSAGE_TYPES = {0, 5, 10, 11, 12}  # text, announcement, and guild threads
 
 
+class _PatrolLoader(yaml.SafeLoader):
+    def construct_mapping(self, node, deep=False):
+        mapping = super().construct_mapping(node, deep=deep)
+        # SafeLoader flattens YAML merges into node.value before building the dict.
+        if len(mapping) != len(node.value):
+            raise yaml.YAMLError("Duplicate key in patrol configuration.")
+        return mapping
+
+
 class PatrolGrant(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -69,7 +78,7 @@ class PatrolAuthorization:
 def create_patrol_cli(package_dir: str, profile: str) -> CommandCLI:
     try:
         config = PatrolConfig.model_validate(
-            yaml.safe_load((Path(package_dir) / "patrol.yaml").read_text())
+            yaml.load((Path(package_dir) / "patrol.yaml").read_text(), Loader=_PatrolLoader)
         )
         grant = config.profiles[profile]
     except OSError, UnicodeError, yaml.YAMLError, ValidationError, KeyError:

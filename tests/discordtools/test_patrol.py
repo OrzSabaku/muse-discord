@@ -167,6 +167,15 @@ class Patrol(unittest.TestCase):
             "null",
             "version: 2\nprofiles: {}",
             yaml.safe_dump({**self.config, "unexpected": True}),
+            f"""\
+version: 1
+profiles:
+  morning:
+    read_state: patrol.sqlite
+    channels:
+      '{CHANNEL}': [get-messages]
+      '{CHANNEL}': [get-messages, send-message]
+""",
         ]
         for field, value in [
             ("channels", {CHANNEL: ["delete-own"]}),
