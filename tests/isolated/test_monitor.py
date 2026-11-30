@@ -27,6 +27,7 @@ class Pipeline(unittest.TestCase):
                 m._STATE_STORE.save,
                 m._CAPABILITIES.publish,
                 lambda: False,
+                m._REPLIES.settle,
             )
             state = m.load_state()
             cid = sf()

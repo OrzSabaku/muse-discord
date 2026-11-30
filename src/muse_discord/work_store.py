@@ -156,7 +156,8 @@ class WorkStore:
                    uid=NULL,digest=NULL,expires=NULL WHERE id=?""",
             (status, reason, mid),
         )
-        db.execute("DELETE FROM parts WHERE job=? AND receipt IS NOT NULL", (mid,))
+        # Retain Discord's receipts for diagnostics; completed message bodies are unnecessary.
+        db.execute("UPDATE parts SET body='null' WHERE job=? AND receipt IS NOT NULL", (mid,))
 
     def finish(self, mid, status, reason=None):
         with self.transaction() as db:

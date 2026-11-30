@@ -37,6 +37,18 @@ class JournaledParts:
                     "SELECT * FROM parts WHERE job=? ORDER BY ordinal", (self.job,)
                 ).fetchall()
         plan = [json.loads(row["body"]) for row in rows]
+        # A changed configuration/mention resolution must not approve one text
+        # while retrying a different, previously frozen text under that approval.
+        if plan != [
+            [
+                channel_id,
+                text,
+                reply_to if i == 0 else None,
+                delivery.mentions if delivery else None,
+            ]
+            for i, text in enumerate(parts)
+        ]:
+            raise OutcomeUnknown()
         self.sender.guard({"content": [body[1] for body in plan]}, channel_id)
         for row, (cid, text, ref, mentions) in zip(rows, plan, strict=True):
             if row["receipt"] is not None:

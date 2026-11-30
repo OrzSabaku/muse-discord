@@ -112,7 +112,7 @@ class OutboxDelivery:
             return
         try:
             self.send_payload(auth, payload)
-        except (OutcomeUnknown, Stopping):
+        except OutcomeUnknown, Stopping:
             raise
         except Exception as exc:
             self.record_failure(payload, exc)

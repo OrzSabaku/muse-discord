@@ -4,6 +4,7 @@ import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
+from muse_discord.message_models import Settlement
 from muse_discord.reply_delivery import SEND_RETRY_SECS
 from muse_discord.work_store import OutcomeUnknown, Stopping, WorkStore
 
@@ -27,6 +28,7 @@ class WorkOutbox:
     checkpoint: Callable
     publish: Callable
     stopping: Callable
+    settle: Callable
 
     def waiting(self, since):
         # IPC submissions wake the monitor directly; retries run on the next normal tick.
@@ -94,6 +96,9 @@ class WorkOutbox:
             return
         except OutcomeUnknown:
             status, reason = "unknown", "Discord send outcome unknown"
+            # Includes burst fragments: reconciliation must not turn an unknown
+            # send into a separate, newly generated reply to another fragment.
+            self.settle(state, item, outcome=Settlement("skipped", reason, replied=True))
             print(f"Unconfirmed Discord send: channel={cid} item={mid}; not requeued.", flush=True)
         else:
             if batch.remaining:

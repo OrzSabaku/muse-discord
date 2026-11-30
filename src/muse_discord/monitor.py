@@ -443,7 +443,7 @@ def updates_enabled():
 
 
 def _version_installed(tag, timeout=5):
-    return version_installed(str(project_root(__file__)), tag, timeout)
+    return version_installed(str(project_root(__file__)) if _INSTANCE else BASE_DIR, tag, timeout)
 
 
 def telemetry_notice():
@@ -1037,6 +1037,7 @@ def _initialize_services():
             _STATE_STORE.save,
             _CAPABILITIES.publish,
             _STOP.is_set,
+            _REPLIES.settle,
         )
         _DISCORD.stopping = _STOP.is_set
     _WORK_WAIT = WorkWait(
