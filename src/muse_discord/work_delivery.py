@@ -5,14 +5,7 @@ import secrets
 
 from muse_discord.message_models import DeliveryOptions
 from muse_discord.reply_delivery import SEND_RETRY_SECS
-
-
-class OutcomeUnknown(Exception):
-    pass
-
-
-class Stopping(Exception):
-    pass
+from muse_discord.work_store import OutcomeUnknown, Stopping
 
 
 class JournaledParts:

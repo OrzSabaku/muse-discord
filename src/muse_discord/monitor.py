@@ -12,8 +12,11 @@ MUSE_DISCORD_CONFIG.
 """
 
 import os
+import signal
 import sys
+import threading
 import time
+from contextlib import nullcontext
 
 try:
     import yaml  # noqa: F401 (muse_settings needs it)
@@ -52,6 +55,7 @@ from muse_discord.gateway_session import GatewaySession
 from muse_discord.generated_replies import GeneratedReplies
 from muse_discord.http_runtime import DiscordCalls, RestBackoff
 from muse_discord.ingest import IngestJournal, MessageEnqueuer
+from muse_discord.instance import Instance
 from muse_discord.interaction_dispatch import (
     InteractionResponder,
     InteractionRouter,
@@ -63,7 +67,7 @@ from muse_discord.message_models import (
     QueueContext,
 )
 from muse_discord.message_outcomes import MessageOutcomes
-from muse_discord.message_queue import QueueFiles
+from muse_discord.message_queue import QueueFiles, index_items
 from muse_discord.messaging import formatting as reply_formatting
 from muse_discord.messaging.parts import PartDelivery
 from muse_discord.messaging.sending import MessageSender
@@ -122,10 +126,17 @@ from muse_discord.watches.queue import WatchQueue
 from muse_discord.watches.requests import WatchRequests
 from muse_discord.watches.runtime import WatchRuntime
 from muse_discord.watches.web import WebWatchWork
+from muse_discord.work_delivery import JournaledParts
+from muse_discord.work_outbox import WorkOutbox
+from muse_discord.work_socket import serve
+from muse_discord.work_store import WorkStore
 from muse_discord.work_wait import WorkWait
 from muse_discord.worker_context import WorkerContext
 
-BASE_DIR = str(project_root(__file__))
+_INSTANCE = Instance.configured()
+_WORK: WorkStore | None = None
+_STOP = threading.Event()
+BASE_DIR = str(_INSTANCE.state if _INSTANCE else project_root(__file__))
 STATE_FILE = os.path.join(BASE_DIR, "state.json")
 QUEUE_FILE = os.path.join(BASE_DIR, "reply_queue.json")
 OUTBOX_FILE = os.path.join(BASE_DIR, "reply_outbox.json")
@@ -312,11 +323,16 @@ LOCK_WAIT_SECS = 20
 
 
 def _queue_files():
-    return QueueFiles(QUEUE_FILE, LOCK_FILE, LOCK_WAIT_SECS)
+    return _WORK if _WORK is not None else QueueFiles(QUEUE_FILE, LOCK_FILE, LOCK_WAIT_SECS)
 
 
 def _outbox_files():
-    return OutboxFiles(OUTBOX_FILE, OUTBOX_PROCESSING_FILE, OUTBOX_REJECTED_FILE, _queue_files())
+    return OutboxFiles(
+        OUTBOX_FILE,
+        OUTBOX_PROCESSING_FILE,
+        OUTBOX_REJECTED_FILE,
+        QueueFiles(QUEUE_FILE, LOCK_FILE, LOCK_WAIT_SECS),
+    )
 
 
 def _deliver_outbox_item(batch, item):
@@ -338,7 +354,7 @@ def _deliver_outbox_item(batch, item):
         watches=policy.watches,
         conversation=_conversation(),
         typing=_TYPING,
-        parts=_PARTS,
+        parts=JournaledParts(_WORK, item["item"], _SENDER, _STOP.is_set) if _WORK else _PARTS,
         sender=_SENDER,
         response=_response_policy(),
         directory=_DIRECTORY.scopes,
@@ -421,7 +437,7 @@ def updates_enabled():
 
 
 def _version_installed(tag, timeout=5):
-    return version_installed(BASE_DIR, tag, timeout)
+    return version_installed(str(project_root(__file__)), tag, timeout)
 
 
 def telemetry_notice():
@@ -479,11 +495,16 @@ OWNER_DM_NONCES_FILE = os.path.join(BASE_DIR, "owner_dm_nonces.json")
 
 
 def queue_index(state):
-    return _queue_files().index(state, _SETTINGS.owners)
+    queue = _queue_files()
+    if isinstance(queue, QueueFiles):
+        return queue.index(state, _SETTINGS.owners)
+    return index_items(queue.load(), state, _SETTINGS.owners)
 
 
 _MEMORY: OwnerMemory
-MEMORY_FILE = os.environ.get("MUSE_MEMORY_FILE") or os.path.expanduser("~/MEMORY.md")
+MEMORY_FILE = os.environ.get("MUSE_MEMORY_FILE") or (
+    os.path.join(BASE_DIR, "MEMORY.md") if _INSTANCE else os.path.expanduser("~/MEMORY.md")
+)
 
 
 OWNER_ITEMS_FILE = os.path.join(BASE_DIR, "owner_items.json")
@@ -637,7 +658,7 @@ def enqueue_message(msg, cname, state, queue, context=None):
 
 
 # Processing progress and poison-item counts belong to OutboxProcessor.
-_OUTBOX: OutboxProcessor
+_OUTBOX: OutboxProcessor | WorkOutbox
 _WORK_WAIT: WorkWait
 
 
@@ -726,6 +747,8 @@ _PROCESS_LOCK: MonitorLock
 _GATEWAY: GatewaySession
 
 PIDFILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "monitor.pid")
+if _INSTANCE:
+    PIDFILE = str(_INSTANCE.state / "monitor.pid")
 
 
 def sweep_mentions(state, queue, channels, dms=True):
@@ -1000,6 +1023,16 @@ def _initialize_services():
         _CAPABILITIES.publish,
         _deliver_outbox_item,
     )
+    if _WORK:
+        _OUTBOX = WorkOutbox(
+            _WORK,
+            queue_index,
+            _deliver_outbox_item,
+            _STATE_STORE.save,
+            _CAPABILITIES.publish,
+            _STOP.is_set,
+        )
+        _DISCORD.stopping = _STOP.is_set
     _WORK_WAIT = WorkWait(
         lambda: time.time(),
         lambda state, now: pending_wait(state, now),
@@ -1040,10 +1073,16 @@ def _initialize_services():
 def initialize(config_path=None, token_override=None):
     """Load this monitor's configuration and services once, after importing it."""
     global GUILD_ALLOWLIST
-    global TOKEN, TREAT_AS_HUMAN, _INITIALIZED
+    global TOKEN, TREAT_AS_HUMAN, _INITIALIZED, _WORK
     global _SETTINGS
     if _INITIALIZED:
         raise RuntimeError("monitor is already initialized")
+    if _INSTANCE:
+        if token_override is not None:
+            raise ValueError("isolated monitor does not accept credentials in argv")
+        _INSTANCE.state.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _WORK = WorkStore(_INSTANCE.state / "work.sqlite")
+        config_path = config_path or str(_INSTANCE.config)
     try:
         _SETTINGS = LiveSettings(
             MS.Watcher(
@@ -1073,7 +1112,13 @@ def initialize(config_path=None, token_override=None):
     TOKEN = (
         token_override
         if token_override is not None
-        else (read_token(initial.token_sources(), BASE_DIR) or "")
+        else (
+            read_token(
+                initial.token_sources(),
+                os.path.dirname(config_path) if _INSTANCE and config_path else BASE_DIR,
+            )
+            or ""
+        )
     )
     if not TOKEN:
         print(
@@ -1090,10 +1135,35 @@ def main():
     if not _INITIALIZED:
         options = parse_options()
         initialize(options.config, token_override=options.token)
+    if _INSTANCE:
+
+        def stop(*_):
+            _STOP.set()
+            _GATEWAY.status["wake"].set()
+
+        signal.signal(signal.SIGTERM, stop)
+        signal.signal(signal.SIGINT, stop)
     state, inbox, status = _start_monitor()
+    endpoint = (
+        serve(
+            _INSTANCE.runtime / "worker.sock",
+            _WORK,
+            int(os.environ["MUSE_DISCORD_WORKER_UID"]),
+            _STOP.is_set,
+            status["wake"].set,
+        )
+        if _INSTANCE
+        else nullcontext()
+    )
+    with endpoint:
+        _run_loop(state, inbox, status)
+    _STATE_STORE.save(state)
+
+
+def _run_loop(state, inbox, status):
     scheduler = _rest_scheduler()
     outbox_pass_at = 0.0
-    while True:
+    while not _STOP.is_set():
         if _HEALTH.rejected or status.get("token_rejected"):
             _STATE_STORE.save(state)
             token_rejected_exit(_HEALTH.rejected or "gateway closed with code 4004")

@@ -73,8 +73,13 @@ class DiscordCalls:
     guard: Callable[[dict, str], dict]
     endpoint: str = "https://discord.com/api/v10"
     read_timeout: float = 8
+    stopping: Callable[[], bool] = lambda: False
 
     def request(self, method, path, data=None, options=None):
+        if self.stopping():
+            from muse_discord.work_store import Stopping
+
+            raise Stopping()
         options = options or RequestOptions()
         files = options.files
         timeout = options.timeout

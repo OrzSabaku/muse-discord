@@ -19,6 +19,14 @@ class Refused(ValueError):
     """A result did not match a current assignment."""
 
 
+class OutcomeUnknown(Exception):
+    pass
+
+
+class Stopping(Exception):
+    pass
+
+
 class WorkStore:
     def __init__(self, path, clock=time.time):
         self.path = Path(path)
