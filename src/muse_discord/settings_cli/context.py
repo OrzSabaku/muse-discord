@@ -8,6 +8,7 @@ import json
 import os
 
 from muse_discord import muse_settings as MS
+from muse_discord.instance import Instance
 from muse_discord.paths import project_root
 
 PKG = str(project_root(__file__))
@@ -16,12 +17,17 @@ MAX_DISCORD_ID_DIGITS = 25
 
 
 def _cfg_path(args):
+    instance = Instance.configured()
+    if instance:
+        return args.config or str(instance.config)
     return args.config or os.environ.get("MUSE_DISCORD_CONFIG") or os.path.join(PKG, "config.yaml")
 
 
 def _state(cfg):
+    instance = Instance.configured()
+    directory = str(instance.state) if instance else os.path.dirname(os.path.abspath(cfg))
     try:
-        with open(os.path.join(os.path.dirname(os.path.abspath(cfg)), "state.json")) as f:
+        with open(os.path.join(directory, "state.json")) as f:
             data = json.load(f)
         return data if isinstance(data, dict) else {}
     except OSError, ValueError:
@@ -36,7 +42,9 @@ def _known_guilds(cfg):
 def _directory(cfg):
     """directory.json (written by the running monitor: its servers, with
     member counts, and their channels), or None."""
-    for d in (os.path.dirname(os.path.abspath(cfg)), PKG):
+    instance = Instance.configured()
+    paths = (str(instance.state),) if instance else (os.path.dirname(os.path.abspath(cfg)), PKG)
+    for d in paths:
         try:
             with open(os.path.join(d, "directory.json")) as f:
                 data = json.load(f)

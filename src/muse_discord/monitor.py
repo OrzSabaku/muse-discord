@@ -1086,8 +1086,18 @@ def initialize(config_path=None, token_override=None):
     if _INSTANCE:
         if token_override is not None:
             raise ValueError("isolated monitor does not accept credentials in argv")
+        if config_path and os.path.abspath(config_path) != str(_INSTANCE.config):
+            raise ValueError("select the isolated configuration with MUSE_DISCORD_CONFIG")
         _INSTANCE.state.mkdir(mode=0o700, parents=True, exist_ok=True)
         _WORK = WorkStore(_INSTANCE.state / "work.sqlite")
+        from muse_discord.settings import database
+        from muse_discord.settings.overlay import OVERLAY_NAME, _read_overlay_doc
+
+        legacy_overlay = _INSTANCE.state / OVERLAY_NAME
+        database.initialize(
+            _INSTANCE.state / "settings.sqlite",
+            lambda: _read_overlay_doc(legacy_overlay, strict=True),
+        )
         config_path = config_path or str(_INSTANCE.config)
     try:
         _SETTINGS = LiveSettings(
