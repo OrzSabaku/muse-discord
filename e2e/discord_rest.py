@@ -123,8 +123,9 @@ class Bot:
                 n5xx += 1
                 self._sleep(2 * n5xx)
                 continue
+            detail = raw[:300].decode("utf-8", "replace")
             raise DiscordError(
-                f"{method} {path} -> HTTP {status}",
+                f"{method} {path} -> HTTP {status}: {detail}",
                 status=status,
                 transient=status >= HTTPStatus.INTERNAL_SERVER_ERROR
                 or status == HTTPStatus.TOO_MANY_REQUESTS,
