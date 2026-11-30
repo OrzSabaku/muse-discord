@@ -8,6 +8,9 @@ import re
 import time
 from dataclasses import dataclass, field
 
+from muse_discord.snowflakes import first_snowflake
+from muse_discord.snowflakes import snowflake_ts as _snowflake_ts
+
 FOLLOW_UP_WINDOW_SECS = 120
 THREAD_TYPES = (10, 11, 12)
 PRIVATE_THREAD_TYPE = 12
@@ -26,13 +29,6 @@ def is_forwarded(msg):
     forwarded content in message_snapshots)."""
     ref = msg.get("message_reference") or {}
     return ref.get("type") == 1 or bool(msg.get("message_snapshots"))
-
-
-def _snowflake_ts(mid):
-    try:
-        return ((int(mid) >> 22) + 1420070400000) / 1000.0
-    except Exception:
-        return 0.0
 
 
 @dataclass(frozen=True)
@@ -239,4 +235,4 @@ def msg_link(gid, cid, mid):
 
 def now_snowflake():
     """A message id for "now": every later message is newer than it."""
-    return str((int(time.time() * 1000) - 1420070400000) << 22)
+    return str(first_snowflake(time.time()))

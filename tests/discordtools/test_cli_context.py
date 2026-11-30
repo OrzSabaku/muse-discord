@@ -37,13 +37,13 @@ class CommandContext(unittest.TestCase):
             )
             first.session.api = Mock(return_value={"id": CHANNEL, "type": 0})
             second.session.api = Mock(return_value={"id": CHANNEL, "type": 0})
-            first.auth.binding.update({"for": ITEM, "nonce": "a" * 32, "cmd": "read"})
-            first.auth.authorize_command()
-            first.auth.guard_target(CHANNEL)
+            guard = first.auth.authorize_command("read", ITEM, "a" * 32)
+            guard(CHANNEL)
             with self.assertRaises(SystemExit):
-                second.auth.guard_target(CHANNEL)
-            self.assertIsNone(second.auth.binding["entry"])
-            first.auth.guard_target(CHANNEL)
+                second.auth.authorize_command("read", None, None)
+            with self.assertRaises(SystemExit):
+                first.auth.authorize_command("read", ITEM, "wrong")
+            guard(CHANNEL)
 
 
 if __name__ == "__main__":

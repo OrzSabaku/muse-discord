@@ -1,8 +1,8 @@
 """discord_rest.py -- the e2e harness's minimal Discord REST client.
 
 The driver bots (playing users) and the harness itself talk to Discord
-through this module only: stdlib urllib, no gateway. It is NOT the
-product's client; monitor.py has its own.
+through this module only: aiohttp, no gateway. The driver stays independent
+of the product's Discord client so it can observe transport regressions.
 
     bot = Bot(token)
     me = bot.me()
@@ -19,21 +19,21 @@ is retried a few times with growing gaps. Anything else raises
 DiscordError. Error messages never contain the token.
 """
 
+import asyncio
 import contextlib
 import json
-import os
 import time
-import urllib.error
-import urllib.request
-import uuid
 from http import HTTPStatus
+from pathlib import Path
+from urllib.parse import urlsplit
+from urllib.request import getproxies, proxy_bypass
+
+import aiohttp
 
 MESSAGE_PAGE_SIZE = 100
 
 API = "https://discord.com/api/v10"
 USER_AGENT = "DiscordBot (https://github.com/cszach/muse-discord, e2e)"
-# Discord's epoch (2015-01-01) in ms, for snowflake <-> time.
-DISCORD_EPOCH_MS = 1420070400000
 MAX_429_RETRIES = 8
 MAX_5XX_RETRIES = 4
 TIMEOUT = 30
@@ -51,43 +51,6 @@ class DiscordError(Exception):
         self.transient = transient
 
 
-def snowflake_time(snowflake):
-    """Epoch seconds encoded in a Discord id."""
-    return ((int(snowflake) >> 22) + DISCORD_EPOCH_MS) / 1000.0
-
-
-def _multipart(payload, files):
-    """Encode payload_json plus files[n] as multipart/form-data."""
-    boundary = "e2e" + uuid.uuid4().hex
-    out = []
-
-    def part(headers, body):
-        out.append(f"--{boundary}\r\n".encode())
-        for h in headers:
-            out.append(f"{h}\r\n".encode())
-        out.append(b"\r\n")
-        out.append(body)
-        out.append(b"\r\n")
-
-    part(
-        ['Content-Disposition: form-data; name="payload_json"', "Content-Type: application/json"],
-        json.dumps(payload).encode(),
-    )
-    for i, path in enumerate(files):
-        name = os.path.basename(path)
-        with open(path, "rb") as f:
-            data = f.read()
-        part(
-            [
-                f'Content-Disposition: form-data; name="files[{i}]"; filename="{name}"',
-                "Content-Type: application/octet-stream",
-            ],
-            data,
-        )
-    out.append(f"--{boundary}--\r\n".encode())
-    return b"".join(out), f"multipart/form-data; boundary={boundary}"
-
-
 class Bot:
     """One bot account's REST session."""
 
@@ -101,62 +64,72 @@ class Bot:
 
     # --- transport ---
 
-    def _open(self, req):
-        """urlopen, isolated so tests can replace it."""
-        return urllib.request.urlopen(req, timeout=TIMEOUT)
+    async def _exchange(self, method, path, body, files):
+        # aiohttp's trust_env also imports origin credentials from .netrc.
+        # Consult only the proxy settings so Bot is the sole origin auth.
+        url = urlsplit(self.api)
+        proxy = None if proxy_bypass(url.netloc) else getproxies().get(url.scheme)
+        form = None
+        if files:
+            form = aiohttp.FormData()
+            form.add_field("payload_json", json.dumps(body or {}), content_type="application/json")
+            for i, filename in enumerate(files):
+                file = Path(filename)
+                form.add_field(
+                    f"files[{i}]",
+                    file.read_bytes(),
+                    filename=file.name,
+                    content_type="application/octet-stream",
+                )
+        async with (
+            aiohttp.ClientSession(
+                headers={"Authorization": f"Bot {self._token}", "User-Agent": USER_AGENT},
+                trust_env=False,
+                timeout=aiohttp.ClientTimeout(total=TIMEOUT),
+            ) as session,
+            session.request(
+                method,
+                self.api + path,
+                proxy=proxy,
+                allow_redirects=False,
+                data=form,
+                json=None if files else body,
+            ) as response,
+        ):
+            return response.status, response.headers, await response.read()
 
     def request(self, method, path, body=None, files=None):
         """One API call, with 429 / 5xx retries. Returns parsed JSON, or
         None for an empty (204) response."""
-        url = self.api + path
         n429 = n5xx = 0
         while True:
-            if files:
-                data, ctype = _multipart(body or {}, files)
-            elif body is not None:
-                data, ctype = json.dumps(body).encode(), "application/json"
-            else:
-                data, ctype = None, None
-            req = urllib.request.Request(url, data=data, method=method)
-            req.add_header("Authorization", f"Bot {self._token}")
-            req.add_header("User-Agent", USER_AGENT)
-            if ctype:
-                req.add_header("Content-Type", ctype)
             try:
-                with self._open(req) as resp:
-                    raw = resp.read()
-                return json.loads(raw) if raw else None
-            except urllib.error.HTTPError as e:
-                status = e.code
-                try:
-                    raw = e.read()
-                except Exception:
-                    raw = b""
-                finally:
-                    e.close()
-                if status == HTTPStatus.TOO_MANY_REQUESTS and n429 < MAX_429_RETRIES:
-                    n429 += 1
-                    self._sleep(_retry_after(e, raw))
-                    continue
-                if status >= HTTPStatus.INTERNAL_SERVER_ERROR and n5xx < MAX_5XX_RETRIES:
-                    n5xx += 1
-                    self._sleep(2 * n5xx)
-                    continue
-                detail = raw[:300].decode("utf-8", "replace")
-                raise DiscordError(
-                    f"{method} {path} -> HTTP {status}: {detail}",
-                    status=status,
-                    transient=status >= HTTPStatus.INTERNAL_SERVER_ERROR
-                    or status == HTTPStatus.TOO_MANY_REQUESTS,
-                ) from None
-            except (urllib.error.URLError, OSError) as e:
+                status, headers, raw = asyncio.run(self._exchange(method, path, body, files))
+            except (aiohttp.ClientError, TimeoutError) as e:
                 if n5xx < MAX_5XX_RETRIES:
                     n5xx += 1
                     self._sleep(2 * n5xx)
                     continue
                 raise DiscordError(
-                    f"{method} {path} -> network error: {e}", transient=True
+                    f"{method} {path} -> network error: {type(e).__name__}", transient=True
                 ) from None
+            if HTTPStatus.OK <= status < HTTPStatus.MULTIPLE_CHOICES:
+                return json.loads(raw) if raw else None
+            if status == HTTPStatus.TOO_MANY_REQUESTS and n429 < MAX_429_RETRIES:
+                n429 += 1
+                self._sleep(_retry_after(headers, raw))
+                continue
+            if status >= HTTPStatus.INTERNAL_SERVER_ERROR and n5xx < MAX_5XX_RETRIES:
+                n5xx += 1
+                self._sleep(2 * n5xx)
+                continue
+            detail = raw[:300].decode("utf-8", "replace")
+            raise DiscordError(
+                f"{method} {path} -> HTTP {status}: {detail}",
+                status=status,
+                transient=status >= HTTPStatus.INTERNAL_SERVER_ERROR
+                or status == HTTPStatus.TOO_MANY_REQUESTS,
+            )
 
     # --- API ---
 
@@ -239,7 +212,7 @@ class Bot:
         return self.request("GET", f"/guilds/{guild_id}/channels") or []
 
 
-def _retry_after(err, raw):
+def _retry_after(headers, raw):
     """Seconds to wait on a 429: the JSON retry_after, else the header,
     else 2; capped so a bad value cannot hang the run."""
     secs = None
@@ -247,7 +220,7 @@ def _retry_after(err, raw):
         secs = float(json.loads(raw or b"{}").get("retry_after"))
     if secs is None:
         try:
-            secs = float(err.headers.get("Retry-After"))
+            secs = float(headers.get("Retry-After"))
         except TypeError, ValueError, AttributeError:
             secs = 2.0
     return min(max(secs, 0.1), 60.0) + 0.1

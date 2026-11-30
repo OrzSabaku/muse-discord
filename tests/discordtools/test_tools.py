@@ -266,9 +266,9 @@ class Binding(unittest.TestCase):
                     return result
 
                 module.session.api = fake_api
-                module.media_tools = lambda: MediaTools(
+                module.media_tools = lambda guard: MediaTools(
                     module.session.api,
-                    module.auth.guard_target,
+                    guard,
                     temp,
                     lambda *args: {"path": str(Path(temp) / "media/x.png")},
                 )

@@ -2,6 +2,7 @@
 # from Discord, and the backups bin/settings.py migrate / fold keep
 config.yaml
 patrol.yaml
+patrol.toml
 patrol-*.sqlite*
 servers/*.yaml
 servers/*.yaml.bak-*

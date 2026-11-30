@@ -60,6 +60,7 @@ import discord_rest
 import judge
 import scenario
 import sut
+from discord.utils import snowflake_time
 
 E2E_DIR = os.path.dirname(os.path.abspath(__file__))
 SCENARIO_DIR = os.path.join(E2E_DIR, "scenarios")
@@ -875,7 +876,7 @@ def cleanup_stale_channels(bot, guild_id):
         for ch in bot.guild_channels(guild_id):
             if not str(ch.get("name", "")).startswith("e2e-"):
                 continue
-            age = time.time() - discord_rest.snowflake_time(ch["id"])
+            age = time.time() - snowflake_time(int(ch["id"])).timestamp()
             if age > STALE_CHANNEL_SECS:
                 log(f"deleting stale channel #{ch['name']}")
                 bot.delete_channel(ch["id"])

@@ -23,8 +23,12 @@ import sys
 import tempfile
 import types
 import unittest
-import urllib.error
+from pathlib import Path
 from typing import ClassVar
+from unittest.mock import AsyncMock, patch
+
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 E2E = os.path.dirname(HERE)
@@ -108,38 +112,6 @@ def load_run():
 
 # ---------------------------------------------------------------------
 # A scripted Discord.
-
-
-class FakeHTTP:
-    """Responses for Bot._open: (status, body dict/list/None, headers)."""
-
-    def __init__(self, responses):
-        self.responses = list(responses)
-        self.requests = []
-
-    def __call__(self, req):
-        self.requests.append(req)
-        status, body, headers = self.responses.pop(0)
-        raw = json.dumps(body).encode() if body is not None else b""
-        if status >= 400:
-            raise urllib.error.HTTPError(
-                req.full_url, status, "err", headers or {}, io.BytesIO(raw)
-            )
-        return _Resp(raw)
-
-
-class _Resp:
-    def __init__(self, raw):
-        self.raw = raw
-
-    def read(self):
-        return self.raw
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *a):
-        return False
 
 
 class Guild:
@@ -406,7 +378,12 @@ class DiscordRestTests(unittest.TestCase):
 
         def bot(responses):
             b = discord_rest.Bot(FAKE_TOKEN, sleep=slept.append)
-            b._open = FakeHTTP(responses)
+            b._exchange = AsyncMock(
+                side_effect=[
+                    (status, headers, json.dumps(body).encode())
+                    for status, body, headers in responses
+                ]
+            )
             return b
 
         b = bot([(429, {"retry_after": 1.5}, {}), (200, {"id": "1", "username": "x"}, {})])
@@ -425,8 +402,66 @@ class DiscordRestTests(unittest.TestCase):
         # would list the SUT in a reply's mentions (reply != mention).
         b = bot([(200, {"id": "9"}, {})])
         b.send("55", "hi", reply_to="7")
-        body = json.loads(b._open.requests[0].data)
+        body = b._exchange.await_args.args[2]
         self.assertEqual(body["allowed_mentions"], {"parse": ["users"], "replied_user": False})
+
+
+class DriverTransport(unittest.IsolatedAsyncioTestCase):
+    async def test_bot_auth_with_netrc_and_environment_proxy(self):
+        def endpoint(label):
+            async def receive(request):
+                return web.json_response([label, request.headers.get("Authorization")])
+
+            app = web.Application()
+            app.router.add_get("/users/@me", receive)
+            return TestServer(app)
+
+        async with endpoint("origin") as origin, endpoint("proxy") as proxy:
+            bot = discord_rest.Bot(FAKE_TOKEN, api=str(origin.make_url("/")))
+            with tempfile.TemporaryDirectory() as temp:
+                netrc = Path(temp) / ".netrc"
+                netrc.write_text("default login irrelevant password unused\n")
+                netrc.chmod(0o600)
+                env = {"HOME": temp, "NETRC": str(netrc), "http_proxy": str(proxy.make_url("/"))}
+                for bypass, expected in [
+                    ("127.0.0.1", "origin"),
+                    (f"127.0.0.1:{origin.port}", "origin"),
+                    (f"127.0.0.1:{proxy.port}", "proxy"),
+                    ("", "proxy"),
+                ]:
+                    with (
+                        self.subTest(bypass=bypass),
+                        patch.dict(os.environ, {**env, "no_proxy": bypass}, clear=True),
+                    ):
+                        _, _, raw = await bot._exchange("GET", "/users/@me", None, None)
+                        self.assertEqual(json.loads(raw), [expected, f"Bot {FAKE_TOKEN}"])
+
+    async def test_sends_discord_json_and_exact_file_bytes(self):
+        async def receive(request):
+            form = await request.post()
+            return web.json_response(
+                {
+                    "payload": json.loads(form["payload_json"]),
+                    "file": form["files[0]"].file.read().hex(),
+                    "filename": form["files[0]"].filename,
+                }
+            )
+
+        app = web.Application()
+        app.router.add_post("/messages", receive)
+        async with TestServer(app) as server:
+            bot = discord_rest.Bot(FAKE_TOKEN, api=str(server.make_url("/")))
+            with tempfile.TemporaryDirectory() as temp:
+                file = Path(temp) / "test.png"
+                blob = b"\x89PNG\x00\xff\r\n"
+                file.write_bytes(blob)
+                with patch.object(discord_rest, "proxy_bypass", return_value=True):
+                    status, _, raw = await bot._exchange(
+                        "POST", "/messages", {"content": "hi"}, [file]
+                    )
+        self.assertEqual(status, 200)
+        expected = {"payload": {"content": "hi"}, "file": blob.hex(), "filename": "test.png"}
+        self.assertEqual(json.loads(raw), expected)
 
 
 FAKE_MONITOR = r"""
