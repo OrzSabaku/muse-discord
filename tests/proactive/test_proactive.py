@@ -429,6 +429,41 @@ servers:
         self.assertTrue(2 <= wakes <= 8, wakes)
 
 
+class IsolatedPosting(Base):
+    def test_isolated_slot_binds_candidate_and_records_confirmed_receipt(self):
+        import tempfile
+
+        from isolated_harness import isolated_queue
+
+        from muse_discord.work_store import Refused
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = isolated_queue(self.m, tmp)
+            slot = self.heartbeat("public")
+            lease = store.claim(1)
+            self.assertEqual(slot["message_id"], lease["id"])
+            self.assertNotIn(self.nonce(), str(lease))
+            targets = lease["context"]["proactive"]["targets"]
+            self.assertTrue(all(t["type"] == "channel" for t in targets))
+            cid = targets[0]["channel_id"]
+            with self.assertRaises(Refused):
+                store.submit(1, lease["id"], lease["lease"], "hello", target=OWNER_DM)
+            store.submit(1, lease["id"], lease["lease"], "hello", target=cid)
+            self.m._send_outbox(self.st)
+            sends = self.sends(cid)
+            self.assertEqual(len(sends), 1)
+            self.assertEqual(sends[0]["allowed_mentions"], {"parse": []})
+            self.assertTrue(sends[0]["enforce_nonce"])
+            self.assertNotIn("message_reference", sends[0])
+            with store.transaction(write=False) as db:
+                self.assertTrue(
+                    db.execute("SELECT receipt FROM parts WHERE job=?", (lease["id"],)).fetchone()[
+                        0
+                    ]
+                )
+            self.assertIsNone(store.claim(1))
+
+
 class Posting(Base):
     def setUp(self):
         super().setUp()

@@ -14,6 +14,7 @@ class Batch:
     state: dict
     picked: float
     index: dict
+    kind: str = ""
     remaining: list = field(default_factory=list)
     rejects: list = field(default_factory=list)
     settled: list = field(default_factory=list)
@@ -40,7 +41,8 @@ class WorkOutbox:
         for item in state.get("released", []):
             with self.store.transaction() as db:
                 db.execute(
-                    "UPDATE jobs SET status='submitted',payload=?,result=?,kind='approved' "
+                    "UPDATE jobs SET status='submitted',payload=?,result=?,kind=CASE WHEN kind IN "
+                    "('reminder','watch-met') THEN 'approved-fire' ELSE 'approved' END "
                     "WHERE id=? AND status='held'",
                     (json.dumps(item), item["text"], item["item"]),
                 )
@@ -58,7 +60,7 @@ class WorkOutbox:
     @staticmethod
     def _item(state, row):
         mid, cid = row["id"], row["channel"]
-        if row["kind"] == "approved":
+        if row["kind"] in ("approved", "approved-fire"):
             item = json.loads(row["payload"])
         else:
             item = {"item": mid, "channel_id": cid, "reply_to": mid}
@@ -66,6 +68,8 @@ class WorkOutbox:
                 item["silent"] = True
             else:
                 item["text"] = row["result"]
+            if schedule := json.loads(row["payload"]).get("requested_schedule"):
+                item["schedule"] = schedule
             for state_key, out_key in [
                 ("reply_nonces", "reply_nonce"),
                 ("nl_nonces", "owner_dm_nonce"),
@@ -79,7 +83,7 @@ class WorkOutbox:
     def _process(self, state, row, index):
         mid, cid = row["id"], row["channel"]
         item = self._item(state, row)
-        batch = Batch(state, self.store.clock(), index)
+        batch = Batch(state, self.store.clock(), index, row["kind"])
         with self.store.transaction(write=False) as db:
             unresolved = db.execute(
                 "SELECT min(started) FROM parts WHERE job=? AND receipt IS NULL", (mid,)

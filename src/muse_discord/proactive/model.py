@@ -112,3 +112,4 @@ class ProactiveContext:
     settings: Callable[[], MS.Settings]
     settings_card: Callable[..., Any]
     started_item_id: Callable[..., Any]
+    public_slots_only: bool = False

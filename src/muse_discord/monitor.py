@@ -222,15 +222,23 @@ def _proactive_context():
         queued_item_meta=lambda *args, **kwargs: _REPLIES.queued_meta(*args, **kwargs),
         rest_backing_off=_BACKOFF.active,
         scope_for=_DIRECTORY.scopes.for_message,
-        send_fragmented=lambda *args, **kwargs: _PARTS.send(*args, **kwargs),
+        send_fragmented=_send_slot_parts,
         send_reply=lambda *args, **kwargs: _SENDER.reply(*args, **kwargs),
         settings=lambda *args, **kwargs: settings(*args, **kwargs),
         settings_card=lambda *args, **kwargs: _worker_context().settings_card(*args, **kwargs),
         started_item_id=W.new_fire_id,
+        public_slots_only=bool(_INSTANCE),
     )
 
 
 PRO = NoProactive()
+
+
+def _send_slot_parts(cid, parts, ref, attachments, delivery):
+    sender = JournaledParts(_WORK, delivery.nonce, _SENDER, _STOP.is_set) if _WORK else _PARTS
+    return sender.send(cid, parts, ref, attachments, delivery=delivery)
+
+
 # Configuration reloads, owner state and edit serialization belong to LiveSettings.
 
 
@@ -342,6 +350,9 @@ def _outbox_files():
 
 
 def _deliver_outbox_item(batch, item):
+    if getattr(batch, "kind", "") == "proactive":
+        _deliver_slot(batch, item)
+        return
     policy = ReplyPolicy(
         binding=_reply_binding(),
         owners=_OWNER_AUTH,
@@ -352,6 +363,7 @@ def _deliver_outbox_item(batch, item):
         queue=_queue_files(),
         rejected_path=OUTBOX_REJECTED_FILE,
         max_reply_chars=_SETTINGS.engine.max_reply_chars,
+        require_fire=getattr(batch, "kind", "") in ("reminder", "watch-met", "approved-fire"),
     )
     effects = ReplyEffects(
         state=_REPLIES,
@@ -368,6 +380,27 @@ def _deliver_outbox_item(batch, item):
         max_reply_chars=_SETTINGS.engine.max_reply_chars,
     )
     OutboxDelivery(batch, item, policy, effects, batch.current).process()
+
+
+def _deliver_slot(batch, item):
+    # A slot never falls through to ordinary reply authorization, even if the
+    # proactive store is unavailable. Resolve its private nonce in the monitor.
+    slot = (PRO.store.data() or {}).get("slot") or {}
+    if slot.get("id") != item["item"] or not slot.get("nonce"):
+        batch.rejects.append("slot unavailable")
+        return
+    post = {k: item[k] for k in ("item", "channel_id", "text", "silent") if k in item}
+    post["owner_dm_nonce"] = slot["nonce"]
+    verdict = PRO.delivery.outbox_item(batch.state, post)
+    if verdict is None or verdict.reject:
+        batch.rejects.append("slot refused")
+    elif verdict.retry:
+        item["_retry"] = {"next": slot["posts"][post["channel_id"]]["next"]}
+        batch.remaining.append(item)
+    elif (slot["posts"].get(post["channel_id"]) or {}).get("status") == "failed":
+        batch.rejects.append("proactive send failed")
+    else:
+        batch.settled.append(item)
 
 
 def _queue_publication():

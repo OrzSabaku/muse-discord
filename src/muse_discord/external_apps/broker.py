@@ -39,7 +39,7 @@ def _read(path):
         raise Refused("SOURCE_UNAVAILABLE") from None
 
 
-def authorize(root, settings, for_id, nonce):
+def authorize(root, settings, for_id, nonce, *, item_source=None):
     if (
         not re.fullmatch(r"[1-9][0-9]{16,19}", for_id or "")
         or not isinstance(nonce, str)
@@ -50,12 +50,18 @@ def authorize(root, settings, for_id, nonce):
     want = nonces.get(for_id) if isinstance(nonces, dict) else None
     if not isinstance(want, str) or not hmac.compare_digest(want.encode(), nonce.encode()):
         raise Refused("OWNER_DM_REQUIRED")
-    queue = _read(root / "reply_queue.json")
-    if not isinstance(queue, list):
-        raise Refused("OWNER_DM_REQUIRED")
-    item = next((q for q in queue if isinstance(q, dict) and q.get("message_id") == for_id), None)
+    if item_source is None:
+        queue = _read(root / "reply_queue.json")
+        if not isinstance(queue, list):
+            raise Refused("OWNER_DM_REQUIRED")
+        item = next(
+            (q for q in queue if isinstance(q, dict) and q.get("message_id") == for_id), None
+        )
+    else:
+        item = item_source()
     if (
         not item
+        or item.get("message_id") != for_id
         or item.get("kind") != "dm"
         or item.get("from_bot") is not False
         or str(item.get("author_id")) not in settings.owners
@@ -132,6 +138,15 @@ class Broker:
         self.root = Path(root)
         self.config = Path(config) if config else self.root / "config.yaml"
         self.executor, self.clock = executor, clock
+        self.policy_path = self.root / "external-apps.yaml"
+        self.item_source = None
+
+    @classmethod
+    def isolated_reader(cls, instance, item_source):
+        broker = cls(instance.state, instance.config)
+        broker.item_source = item_source
+        broker.policy_path = instance.config.parent / "external-apps.yaml"
+        return broker
 
     def context(self, for_id, nonce):
         try:
@@ -141,10 +156,12 @@ class Broker:
             raise Refused("INVALID_SETTINGS") from None
         if level == "off":
             raise Refused("POLICY_DENIED")
-        source = authorize(self.root, settings, for_id, nonce)
-        policy = load_policy(self.root / "external-apps.yaml")
+        source = authorize(self.root, settings, for_id, nonce, item_source=self.item_source)
+        policy = load_policy(self.policy_path)
         # Raising policy later cannot increase an already queued DM's powers.
         level = LEVELS[min(LEVELS.index(level), LEVELS.index(source["source_level"]))]
+        if self.item_source is not None:
+            level = "read-only"
         return source, policy, level
 
     def plan(self, for_id, nonce, app_id, tool, arguments):

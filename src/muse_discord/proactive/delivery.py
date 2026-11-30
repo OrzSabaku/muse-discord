@@ -20,6 +20,7 @@ from muse_discord.proactive.model import (
 )
 from muse_discord.proactive.store import ProactiveStore
 from muse_discord.proactive.targets import TargetPolicy
+from muse_discord.work_store import OutcomeUnknown, Stopping
 
 
 @dataclass
@@ -53,6 +54,8 @@ class SlotDelivery:
             return None
         try:
             return self._decide(state, item, d, s, sid)
+        except OutcomeUnknown, Stopping:
+            raise
         except Exception as e:
             print(f"Proactive: slot {sid}: {type(e).__name__}: {e}", flush=True)
             return Verdict(f"slot {sid}: could not be checked", spent=sid)
@@ -162,6 +165,8 @@ class SlotDelivery:
             msgs = self.context.send_fragmented(
                 cid, parts, None, (), delivery=DeliveryOptions(mentions=mentions, nonce=sid)
             )
+        except OutcomeUnknown, Stopping:
+            raise
         except Exception as e:
             return self._send_failure(s, cid, now, e)
         post["status"] = "sent"

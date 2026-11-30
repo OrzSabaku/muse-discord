@@ -15,6 +15,35 @@ from muse_discord.work_store import WorkStore
 
 
 class Pipeline(unittest.TestCase):
+    def test_missing_fire_does_not_fall_back_to_a_normal_reply(self):
+        from isolated_harness import isolated_queue
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ):
+            m = load_monitor(tmp)
+            store = isolated_queue(m, tmp)
+            mid, cid = sf(), sf()
+            state = m.load_state()
+            state.setdefault("reply_nonces", {})[mid] = {"nonce": "valid-but-not-a-fire"}
+            store.edit(
+                add=[
+                    {
+                        "kind": "reminder",
+                        "channel_id": cid,
+                        "message_id": mid,
+                        "reminder": {"items": []},
+                    }
+                ]
+            )
+            assignment = store.claim(1)
+            store.submit(1, mid, assignment["lease"], "stale notice")
+            m._send_outbox(state)
+            self.assertFalse(m.api.posts)
+            with store.transaction(write=False) as db:
+                self.assertEqual(
+                    db.execute("SELECT status FROM jobs WHERE id=?", (mid,)).fetchone()[0],
+                    "rejected",
+                )
+
     def test_delivery_and_expired_unknown_are_not_reassigned(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ):
             m = load_monitor(tmp)

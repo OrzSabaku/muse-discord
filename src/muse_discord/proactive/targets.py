@@ -63,7 +63,7 @@ class TargetPolicy:
         """
         st = self.st()
         scopes = {}
-        if st.get("proactive.enabled", MS.Scope.dm()):
+        if not self.context.public_slots_only and st.get("proactive.enabled", MS.Scope.dm()):
             scopes["dms"] = MS.Scope.dm()
         for cid, info in self.context.channels().items():
             gid = info.get("guild_id")
@@ -317,7 +317,11 @@ class TargetPolicy:
         context, d = self.context, self.store.data()
         cands = []
         dm_here = self.st().resolve(MS.Scope.dm())
-        if dm_here["proactive.enabled"] and dm_here["who.replies"] != "off":
+        if (
+            not context.public_slots_only
+            and dm_here["proactive.enabled"]
+            and dm_here["who.replies"] != "off"
+        ):
             for uid in sorted(context.owners()):
                 if uid in d["opted_out"]:
                     continue
