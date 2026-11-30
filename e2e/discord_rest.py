@@ -25,6 +25,8 @@ import json
 import time
 from http import HTTPStatus
 from pathlib import Path
+from urllib.parse import urlsplit
+from urllib.request import getproxies, proxy_bypass
 
 import aiohttp
 
@@ -63,6 +65,10 @@ class Bot:
     # --- transport ---
 
     async def _exchange(self, method, path, body, files):
+        # aiohttp's trust_env also imports origin credentials from .netrc.
+        # Consult only the proxy settings so Bot is the sole origin auth.
+        url = urlsplit(self.api)
+        proxy = None if proxy_bypass(url.hostname or "") else getproxies().get(url.scheme)
         form = None
         if files:
             form = aiohttp.FormData()
@@ -78,12 +84,13 @@ class Bot:
         async with (
             aiohttp.ClientSession(
                 headers={"Authorization": f"Bot {self._token}", "User-Agent": USER_AGENT},
-                trust_env=True,
+                trust_env=False,
                 timeout=aiohttp.ClientTimeout(total=TIMEOUT),
             ) as session,
             session.request(
                 method,
                 self.api + path,
+                proxy=proxy,
                 allow_redirects=False,
                 data=form,
                 json=None if files else body,

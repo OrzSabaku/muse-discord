@@ -25,7 +25,7 @@ import types
 import unittest
 from pathlib import Path
 from typing import ClassVar
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from aiohttp import web
 from aiohttp.test_utils import TestServer
@@ -406,7 +406,31 @@ class DiscordRestTests(unittest.TestCase):
         self.assertEqual(body["allowed_mentions"], {"parse": ["users"], "replied_user": False})
 
 
-class DriverUpload(unittest.IsolatedAsyncioTestCase):
+class DriverTransport(unittest.IsolatedAsyncioTestCase):
+    async def test_bot_auth_with_netrc_and_environment_proxy(self):
+        def endpoint(label):
+            async def receive(request):
+                return web.json_response([label, request.headers.get("Authorization")])
+
+            app = web.Application()
+            app.router.add_get("/users/@me", receive)
+            return TestServer(app)
+
+        async with endpoint("origin") as origin, endpoint("proxy") as proxy:
+            bot = discord_rest.Bot(FAKE_TOKEN, api=str(origin.make_url("/")))
+            with tempfile.TemporaryDirectory() as temp:
+                netrc = Path(temp) / ".netrc"
+                netrc.write_text("default login irrelevant password unused\n")
+                netrc.chmod(0o600)
+                env = {"HOME": temp, "NETRC": str(netrc), "http_proxy": str(proxy.make_url("/"))}
+                for bypass, expected in [("127.0.0.1", "origin"), ("", "proxy")]:
+                    with (
+                        self.subTest(expected=expected),
+                        patch.dict(os.environ, {**env, "no_proxy": bypass}, clear=True),
+                    ):
+                        _, _, raw = await bot._exchange("GET", "/users/@me", None, None)
+                        self.assertEqual(json.loads(raw), [expected, f"Bot {FAKE_TOKEN}"])
+
     async def test_sends_discord_json_and_exact_file_bytes(self):
         async def receive(request):
             form = await request.post()
