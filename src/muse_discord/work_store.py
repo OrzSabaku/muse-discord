@@ -8,17 +8,39 @@ import sqlite3
 import time
 from contextlib import closing, contextmanager
 from pathlib import Path
+from typing import Literal
 
 from muse_discord.work_packet import MAX_PACKET, assignment_response, encode
 
 LEASE_SECONDS = 600
 MAX_REPLY_BYTES = 32 * 1024
+MAX_TOOL_READS = 8
 TOKEN_BYTES = 32
 ACTIVE = "('ready','leased','submitted')"
 
 
 class Refused(ValueError):
     """A result did not match a current assignment."""
+
+
+# Only fixed codes cross the worker boundary. Never echo provider errors or user arguments.
+TOOL_ERRORS = frozenset(
+    {
+        "invalid_arguments",
+        "refused",
+        "read_limit",
+        "write_spent",
+        "busy",
+        "execution_failed",
+        "result_unavailable",
+    }
+)
+
+
+class ToolError(Refused):
+    def __init__(self, code):
+        self.code = code if isinstance(code, str) and code in TOOL_ERRORS else "refused"
+        super().__init__(self.code)
 
 
 class OutcomeUnknown(Exception):
@@ -46,6 +68,15 @@ def _assignment(row, token, expires):
         if k in q
     }
     assignment = {"id": row["id"], "lease": token, "expires": expires, "context": context}
+    if q["kind"] == "proactive":
+        context["proactive"] = q["proactive"]
+    elif q["kind"] in ("reminder", "watch-met"):
+        context["reminder"] = q["reminder"]
+    else:
+        context["owner_command"] = q.get("owner_command") is True
+        context["can_remind"] = (q.get("watches") or {}).get("can_set") is True
+        context["channel_id"] = q["channel_id"]
+        context["external_apps"] = q.get("external_apps", {"eligible": False})
     for optional in ("history", "burst_fragments", "reply_to", None):
         if len(encode(assignment_response(assignment))) <= MAX_PACKET:
             return assignment
@@ -69,6 +100,11 @@ class WorkStore:
                 status TEXT NOT NULL DEFAULT 'ready', uid INTEGER, digest BLOB, expires REAL,
                 result TEXT, retry TEXT, due REAL NOT NULL DEFAULT 0, reason TEXT)""")
             db.execute("CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status, due)")
+            db.execute("""CREATE TABLE IF NOT EXISTS tool_use (
+                job TEXT PRIMARY KEY REFERENCES jobs(id), family TEXT NOT NULL,
+                mutated INTEGER NOT NULL, reads INTEGER NOT NULL DEFAULT 0)""")
+            if "reads" not in {row["name"] for row in db.execute("PRAGMA table_info(tool_use)")}:
+                db.execute("ALTER TABLE tool_use ADD COLUMN reads INTEGER NOT NULL DEFAULT 0")
             db.execute("""CREATE TABLE IF NOT EXISTS parts (
                 job TEXT NOT NULL REFERENCES jobs(id), ordinal INTEGER NOT NULL,
                 body TEXT NOT NULL, nonce TEXT NOT NULL, started REAL, receipt TEXT,
@@ -96,7 +132,10 @@ class WorkStore:
             if drop:
                 ids = [
                     r[0]
-                    for r in db.execute(f"SELECT id,payload FROM jobs WHERE status IN {ACTIVE}")
+                    for r in db.execute(
+                        f"SELECT id,payload FROM jobs WHERE status IN {ACTIVE} "
+                        "AND NOT (kind='proactive' AND status='submitted')"
+                    )
                     if drop(json.loads(r[1]))
                 ]
                 for mid in ids:
@@ -106,7 +145,12 @@ class WorkStore:
                 count += db.execute(
                     "INSERT INTO jobs(id,channel,payload,kind) VALUES(?,?,?,?) "
                     "ON CONFLICT(id) DO NOTHING",
-                    (q["message_id"], q["channel_id"], json.dumps(q), q["kind"]),
+                    (
+                        q["message_id"],
+                        "" if q["kind"] == "proactive" else q["channel_id"],
+                        json.dumps(q),
+                        q["kind"],
+                    ),
                 ).rowcount
             return count
 
@@ -116,7 +160,8 @@ class WorkStore:
             with self.transaction() as db:
                 now = self.clock()
                 row = db.execute(
-                    """SELECT id,payload FROM jobs WHERE kind IN ('mention','dm')
+                    """SELECT id,payload FROM jobs
+                    WHERE kind IN ('mention','dm','reminder','watch-met','proactive')
                     AND (status='ready' OR (status='leased' AND expires<=?))
                     ORDER BY rowid LIMIT 1""",
                     (now,),
@@ -134,22 +179,72 @@ class WorkStore:
                     return assignment
                 self._finish(db, row["id"], "rejected", "assignment exceeds IPC packet limit")
 
-    def submit(self, uid, mid, lease, text):
+    def _leased(self, db, uid, mid, lease):
         if not isinstance(mid, str) or not isinstance(lease, str) or len(lease) != 2 * TOKEN_BYTES:
             raise Refused()
+        row = db.execute(
+            """SELECT payload FROM jobs WHERE id=? AND status='leased'
+            AND uid=? AND digest=? AND expires>?""",
+            (mid, uid, hashlib.sha256(lease.encode()).digest(), self.clock()),
+        ).fetchone()
+        if not row:
+            raise Refused()
+        return json.loads(row[0])
+
+    def leased_item(self, uid, mid, lease):
+        with self.transaction(write=False) as db:
+            return self._leased(db, uid, mid, lease)
+
+    def reserve_tool(self, uid, mid, lease, family, use: Literal["read", "write", "check_write"]):
+        # Calendar results belong only in the source DM. Never mix them with
+        # a Discord tool context that could publish elsewhere, even after reissue.
+        with self.transaction() as db:
+            self._leased(db, uid, mid, lease)
+            db.execute(
+                "INSERT INTO tool_use(job,family,mutated) VALUES(?,?,0) "
+                "ON CONFLICT(job) DO NOTHING",
+                (mid, family),
+            )
+            row = db.execute("SELECT * FROM tool_use WHERE job=?", (mid,)).fetchone()
+            if row["family"] != family:
+                raise Refused()
+            if use != "read" and row["mutated"]:
+                raise ToolError("write_spent")
+            if use == "read" and row["reads"] >= MAX_TOOL_READS:
+                raise ToolError("read_limit")
+            if use == "check_write":
+                return
+            db.execute(
+                "UPDATE tool_use SET mutated=max(mutated,?),reads=reads+? WHERE job=?",
+                (int(use == "write"), int(use == "read"), mid),
+            )
+
+    def submit(self, uid, mid, lease, text, **options):
+        if set(options) - {"target", "reminder"}:
+            raise Refused()
+        target = options.get("target")
         if text is not None and (
             not isinstance(text, str) or not text.strip() or len(text.encode()) > MAX_REPLY_BYTES
         ):
             raise Refused()
         with self.transaction() as db:
-            changed = db.execute(
-                """UPDATE jobs SET status='submitted',result=?,uid=NULL,
-                digest=NULL,expires=NULL WHERE id=? AND status='leased' AND uid=? AND digest=?
-                AND expires>?""",
-                (text, mid, uid, hashlib.sha256(lease.encode()).digest(), self.clock()),
-            )
-            if not changed.rowcount:
+            q = self._leased(db, uid, mid, lease)
+            if q["kind"] == "proactive" and text is not None:
+                if not isinstance(target, str) or not any(
+                    t["channel_id"] == target and t["type"] == "channel"
+                    for t in q["proactive"]["targets"]
+                ):
+                    raise Refused()
+            elif target is not None:
                 raise Refused()
+            if "reminder" in options:
+                _attach_reminder(q, options["reminder"], text)
+                db.execute("UPDATE jobs SET payload=? WHERE id=?", (json.dumps(q), mid))
+            db.execute(
+                """UPDATE jobs SET status='submitted',result=?,channel=coalesce(?,channel),uid=NULL,
+                digest=NULL,expires=NULL WHERE id=?""",
+                (text, target, mid),
+            )
 
     def pending(self):
         with self.transaction(write=False) as db:
@@ -179,3 +274,20 @@ class WorkStore:
     def finish(self, mid, status, reason=None):
         with self.transaction() as db:
             self._finish(db, mid, status, reason)
+
+
+def _attach_reminder(q, requested, text):
+    from muse_discord.watches.schema import shape_problems
+
+    if (
+        q["kind"] not in ("mention", "dm")
+        or text is None
+        or not isinstance(requested, dict)
+        or set(requested) - {"after", "at", "note"}
+        or not (q.get("watches") or {}).get("can_set")
+    ):
+        raise Refused()
+    schedule = {"v": 1, "changes": [{"op": "add", "kind": "remind", **requested}]}
+    if shape_problems({"item": q["message_id"], "schedule": schedule}):
+        raise Refused()
+    q["requested_schedule"] = schedule

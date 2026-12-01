@@ -50,8 +50,10 @@ class JournaledParts:
         ]:
             raise OutcomeUnknown()
         self.sender.guard({"content": [body[1] for body in plan]}, channel_id)
+        receipts = []
         for row, (cid, text, ref, mentions) in zip(rows, plan, strict=True):
             if row["receipt"] is not None:
+                receipts.append(row["receipt"])
                 continue
             if self.stopping():
                 raise Stopping()
@@ -73,3 +75,5 @@ class JournaledParts:
                 raise OSError("Discord returned no message ID")
             with self.store.transaction() as db:
                 db.execute("UPDATE parts SET receipt=? WHERE job=? AND ordinal=?", (receipt, *key))
+            receipts.append(receipt)
+        return receipts

@@ -165,7 +165,8 @@ class Proactive:
         was lost, or it ended) leaves the queue: it would never get a
         nonce, and the hook would hold it back for good."""
         s = self.store.data().get("slot") or {}
-        live = s.get("id") if not s.get("spent") else None
+        sending = any(p.get("status") == "sending" for p in s.get("posts", {}).values())
+        live = s.get("id") if not s.get("spent") or sending else None
         try:
             if any(
                 isinstance(q, dict) and q.get("kind") == KIND and str(q.get("message_id")) != live

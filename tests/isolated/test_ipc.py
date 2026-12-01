@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from threading import Event
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 from muse_discord.work_socket import exchange, serve
@@ -44,9 +45,21 @@ class Boundary(unittest.TestCase):
             store = WorkStore(state / "work.sqlite")
             store.edit(add=[{"message_id": "101", "channel_id": "201", "kind": "mention"}])
             path = root / "worker.sock"
-            with serve(path, store, 1, lambda: False, Event().set):
+            with (
+                patch(
+                    "muse_discord.work_tools.run_helper",
+                    return_value={"untrusted": True, "result": "fake"},
+                ) as tool,
+                serve(path, store, 1, lambda: False, Event().set),
+            ):
                 lease = exchange(path, {"op": "claim"})
                 req = dict(op="submit", id="101", lease=lease["lease"], text="hello")
+                query = {k: req[k] for k in ("id", "lease")} | {
+                    "op": "tool",
+                    "call": {"command": "read", "args": ["201"]},
+                }
+                with self.assertRaises(Refused):
+                    exchange(path, query)  # even a valid lease is not a worker UID
                 # Fork only the client; the monitor socket and DB stay in the parent.
                 pid = os.fork()
                 if not pid:
@@ -62,10 +75,15 @@ class Boundary(unittest.TestCase):
                             {"op": "claim"},
                             {**req, "id": "102"},
                             {**req, "channel": "202"},
+                            {**query, "lease": "x" * 64},
+                            {**query, "id": "102"},
                         ]:
                             with self.assertRaises(Refused):
                                 exchange(path, bad)
+                        self.assertEqual(exchange(path, query)["result"], "fake")
                         exchange(path, req)
+                        with self.assertRaises(Refused):
+                            exchange(path, query)
                         with self.assertRaises(Refused):
                             exchange(path, req)
                     except BaseException:
@@ -75,6 +93,7 @@ class Boundary(unittest.TestCase):
                         os._exit(1)
                     os._exit(0)
                 self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 0)
+                tool.assert_called_once_with(1, query)
             self.assertEqual(store.pending()[0]["channel"], "201")
 
 

@@ -21,7 +21,10 @@ def main(socket_path, command):
         return 0
     if assignment["expires"] - time.time() < MIN_LEASE_REMAINING:
         return 1
-    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
+    env = dict(os.environ, MUSE_DISCORD_WORKER_SOCKET=str(socket_path))
+    with subprocess.Popen(
+        command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env
+    ) as process:
         assert process.stdin and process.stdout
         process.stdin.write(json.dumps(assignment["context"]).encode())
         process.stdin.close()
@@ -32,7 +35,7 @@ def main(socket_path, command):
         if process.wait():
             return 1
     reply = json.loads(data)
-    if not isinstance(reply, dict) or set(reply) != {"text"}:
+    if not isinstance(reply, dict) or set(reply) - {"target", "reminder"} != {"text"}:
         return 1
     exchange(
         socket_path, {"op": "submit", "id": assignment["id"], "lease": assignment["lease"], **reply}

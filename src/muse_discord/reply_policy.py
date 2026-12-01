@@ -33,6 +33,7 @@ class ReplyPolicy:
     queue: WorkerQueue
     rejected_path: str
     max_reply_chars: int
+    require_fire: bool = False
 
     def problem(self, item):
         """Why an outbox item cannot be processed, or None. Ids given as
@@ -76,7 +77,7 @@ class ReplyPolicy:
         Returns (fire, handled): handled means the item was settled, set
         aside or kept for a retry here; fire is a bound fire for the send
         path below, else None."""
-        fire = self.watches.bind(item)
+        fire = self._bound_fire(item)
         if isinstance(fire, dict) and fire.get("gone"):
             print(
                 f"Outbox item for reminder {fire['gone']}: it was settled already; nothing sent.",
@@ -108,6 +109,12 @@ class ReplyPolicy:
         if pro.spent:
             settled.append({"item": pro.spent})
         return None, True
+
+    def _bound_fire(self, item):
+        fire = self.watches.bind(item)
+        return (
+            "reminder fire is no longer available" if self.require_fire and fire is None else fire
+        )
 
     def could_name_slot(self, item):
         """When proactive.py cannot say: an item shaped like a slot's answer

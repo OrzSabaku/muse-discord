@@ -231,6 +231,42 @@ class Base(unittest.TestCase):
 
 
 class Reminders(Base):
+    def test_isolated_request_and_fire(self):
+        import tempfile
+
+        from isolated_harness import isolated_queue
+
+        from muse_discord.work_store import Refused
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = isolated_queue(self.mod, tmp)
+            msg, _ = self.ask(U1)
+            request = store.claim(1)
+            self.assertTrue(request["context"]["can_remind"])
+            store.submit(
+                1,
+                request["id"],
+                request["lease"],
+                "OK",
+                reminder={"after": 120, "note": "check supplies"},
+            )
+            self.mod._send_outbox(self.st)
+            self.tick(ahead=125)
+            fire = store.claim(1)
+            self.assertEqual(fire["context"]["kind"], "reminder")
+            self.assertIn("check supplies", str(fire["context"]["reminder"]))
+            with self.assertRaises(Refused):
+                store.submit(1, fire["id"], fire["lease"], "notice", target=CH2)
+            with self.assertRaises(Refused):
+                store.submit(1, fire["id"], fire["lease"], "notice", reminder={"after": 120})
+            store.submit(1, fire["id"], fire["lease"], "notice")
+            self.mod._send_outbox(self.st)
+            path, body = self.mod.api.posts[-1]
+            self.assertEqual(path, f"/channels/{CH}/messages")
+            self.assertEqual(body["message_reference"]["message_id"], msg["id"])
+            self.assertEqual(body["allowed_mentions"]["users"], [U1])
+            self.assertIsNone(store.claim(1))
+
     def test_fires_once_on_time_to_requester_in_place_after_restart(self):
         msg = self.remind(after=120)
         self.assertEqual(len(self.items()), 1, self.out)
