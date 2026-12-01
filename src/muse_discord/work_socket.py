@@ -11,7 +11,7 @@ import threading
 from contextlib import contextmanager, suppress
 
 from muse_discord.work_packet import MAX_PACKET, assignment_response, encode
-from muse_discord.work_store import Refused
+from muse_discord.work_store import Refused, ToolError
 
 IO_TIMEOUT = 2
 TOOL_REPLY_TIMEOUT = 85
@@ -37,6 +37,8 @@ def exchange(path, request):
         send(conn, request)
         response = receive(conn)
         if not response.get("ok"):
+            if request.get("op") == "tool":
+                raise ToolError(response.get("error", "refused"))
             raise Refused()
         return response.get("output") if request.get("op") == "tool" else response.get("assignment")
 
@@ -62,22 +64,41 @@ class WorkServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
             self.slots.release()
 
 
-def _tool(store, lock, uid, req):
+class ToolSlots:
+    """At most two helpers per instance and one per assignment; no wait queue."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.active = set()
+
+    @contextmanager
+    def take(self, mid):
+        with self.lock:
+            if mid in self.active or len(self.active) >= MAX_HELPERS:
+                raise ToolError("busy")
+            self.active.add(mid)
+        try:
+            yield
+        finally:
+            with self.lock:
+                self.active.remove(mid)
+
+
+MAX_HELPERS = 2
+
+
+def _tool(store, slots, uid, req):
     from muse_discord.work_tools import run_helper
 
     store.leased_item(uid, req["id"], req["lease"])
-    if not lock.acquire(blocking=False):
-        raise Refused()
-    try:
+    with slots.take(req["id"]):
         result = run_helper(uid, req)
         store.leased_item(uid, req["id"], req["lease"])
         return result
-    finally:
-        lock.release()
 
 
 def _handler(store, worker_uid, stopping, wake):
-    tool_lock = threading.Lock()
+    slots = ToolSlots()
 
     class Handler(socketserver.BaseRequestHandler):
         def handle(self):
@@ -111,9 +132,16 @@ def _handler(store, worker_uid, stopping, wake):
                     wake()
                     send(conn, {"ok": True})
                 elif req.get("op") == "tool" and set(req) == {"op", "id", "lease", "call"}:
-                    send(conn, {"ok": True, "output": _tool(store, tool_lock, uid, req)})
+                    output = _tool(store, slots, uid, req)
+                    packet = {"ok": True, "output": output}
+                    if len(encode(packet)) > MAX_PACKET:
+                        raise ToolError("result_unavailable")
+                    send(conn, packet)
                 else:
                     raise Refused()
+            except ToolError as exc:
+                with suppress(OSError):
+                    send(conn, {"ok": False, "error": exc.code})
             except ValueError, TypeError, OSError, RecursionError, subprocess.SubprocessError:
                 with suppress(OSError):
                     send(conn, {"ok": False})

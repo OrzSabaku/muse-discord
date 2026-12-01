@@ -6,7 +6,9 @@ import os
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 from unittest.mock import patch
 
 import yaml
@@ -17,7 +19,8 @@ from muse_discord.discord_tools.session import ToolSession
 from muse_discord.external_apps.policy import Refused as AppRefused
 from muse_discord.instance import Instance
 from muse_discord.settings import database
-from muse_discord.work_store import Refused, WorkStore
+from muse_discord.work_socket import ToolSlots, _tool
+from muse_discord.work_store import MAX_TOOL_READS, Refused, ToolError, WorkStore
 
 OWNER, MID, CID, OTHER = (str(100000000000000001 + i) for i in range(4))
 ROOT = Path(__file__).resolve().parents[2]
@@ -158,6 +161,84 @@ class Tools(unittest.TestCase):
             with self.assertRaises(Refused):
                 self.call(call)
             self.assertEqual(sum(c.args[0] == "POST" for c in api.call_args_list), 1)
+
+    def test_invalid_input_keeps_write_available_and_uncertain_send_spends_it(self):
+        self.claim()
+        with self.assertRaisesRegex(ToolError, "invalid_arguments"):
+            work_tools.run_helper(
+                1,
+                {"id": MID, "lease": self.token, "call": {"command": "pin", "args": [CID, "typo"]}},
+            )
+        with self.assertRaisesRegex(ToolError, "invalid_arguments"):
+            self.call({"command": "thread", "args": [CID, "title", "body", "/file"]})
+
+        def api(method, path, data=None):
+            if method == "POST":
+                raise TimeoutError()
+            return {"id": CID, "type": 0}
+
+        with patch.object(ToolSession, "api", side_effect=api):
+            send = {"command": "post", "args": [CID, "text"]}
+            with self.assertRaisesRegex(ToolError, "execution_failed"):
+                self.call(send)
+            with self.assertRaisesRegex(ToolError, "write_spent"):
+                self.call(send)
+
+    def test_read_quota_survives_reassignment_and_restart(self):
+        self.claim()
+        with patch.object(
+            ToolSession,
+            "api",
+            side_effect=lambda method, path, data=None: (
+                [] if "messages?" in path else {"id": CID, "type": 0}
+            ),
+        ) as api:
+            read = {"command": "get-messages", "args": [CID]}
+            for _ in range(MAX_TOOL_READS):
+                self.call(read)
+            self.store = WorkStore(self.store.path, lambda: 10**11)
+            self.token = self.store.claim(1)["lease"]
+            api.reset_mock()
+            with self.assertRaisesRegex(ToolError, "read_limit"):
+                self.call(read)
+            api.assert_not_called()
+
+    def test_busy_job_does_not_block_another_assignment(self):
+        self.claim()
+        self.store.edit(add=[{**self.q, "message_id": OTHER}])
+        first = {"id": MID, "lease": self.token}
+        other = self.store.claim(1)
+        slots = ToolSlots()
+        started, release = Event(), Event()
+
+        def run(uid, req):
+            if req["id"] == MID:
+                started.set()
+                self.assertTrue(release.wait(5))
+            return req["id"]
+
+        with patch.object(work_tools, "run_helper", side_effect=run), ThreadPoolExecutor(1) as pool:
+            future = pool.submit(_tool, self.store, slots, 1, first)
+            try:
+                self.assertTrue(started.wait(5))
+                with self.assertRaisesRegex(ToolError, "busy"):
+                    _tool(self.store, slots, 1, first)
+                self.assertEqual(_tool(self.store, slots, 1, other), OTHER)
+            finally:
+                release.set()
+            self.assertEqual(future.result(), MID)
+
+    def test_native_stdout_is_not_the_result_channel(self):
+        helper = self.state / "bin/assignment-tool.py"
+        helper.parent.mkdir()
+        helper.write_text(
+            "import sys,os\nos.write(1,b'noise on fd 1')\n"
+            'os.write(int(sys.argv[1]),b\'{"untrusted":true,"result":42}\')\n'
+        )
+        with patch.object(
+            work_tools, "__file__", str(self.state / "src/muse_discord/work_tools.py")
+        ):
+            self.assertEqual(work_tools.run_helper(1, {}), {"untrusted": True, "result": 42})
 
 
 if __name__ == "__main__":

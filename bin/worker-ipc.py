@@ -9,6 +9,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from muse_discord.work_socket import MAX_PACKET, exchange
+from muse_discord.work_store import ToolError
 
 
 def main():
@@ -40,6 +41,9 @@ def main():
         if args.operation in ("claim", "tool"):
             print(json.dumps(assignment, ensure_ascii=False))
         return 0
+    except ToolError as exc:
+        print(json.dumps({"error": exc.code}), file=sys.stderr)
+        return 1
     except OSError, ValueError, KeyError, TypeError, RecursionError:
         print("Assignment request refused or monitor unavailable.", file=sys.stderr)
         return 1

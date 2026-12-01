@@ -1,40 +1,19 @@
 """Trusted-side operations for a live isolated assignment. No caller-supplied grants."""
 
-import contextlib
-import io
 import json
 import subprocess
 import sys
+import tempfile
+from functools import partial
 from pathlib import Path
 
 from muse_discord import muse_settings as MS
-from muse_discord.discord_tools.cli import JSON_COMMANDS, CommandCLI, snowflake
+from muse_discord.discord_tools.cli import COMMANDS, CommandCLI
 from muse_discord.discord_tools.session import ToolSession
 from muse_discord.external_apps.broker import Broker
 from muse_discord.work_packet import MAX_PACKET, encode
-from muse_discord.work_store import Refused
+from muse_discord.work_store import Refused, ToolError
 
-# Text-only operations. In particular, neither thread uploads nor media/file
-# retrieval can be used to select a pathname on the monitor.
-READ_COMMANDS = {
-    "get-messages": (1, 3),
-    "list-unread": (1, 2),
-    "resolve-channel": (2, 2),
-    "list-threads": (2, 2),
-    "read": (1, 2),
-}
-WRITE_COMMANDS = {
-    "send-message": (2, 2),
-    "reply-message": (3, 3),
-    "mark-read": (1, 2),
-    "post": (2, 2),
-    "thread": (3, 3),
-    "edit": (3, 3),
-    "react": (3, 3),
-    "pin": (2, 2),
-    "unpin": (2, 2),
-    "delete-own": (2, 2),
-}
 TOOL_TIMEOUT = 75
 
 
@@ -58,28 +37,31 @@ def execute(instance, store, uid, request):
     if set(call) == {"app", "tool", "arguments"}:
         nonce = _nonce(instance.state / "owner_dm_nonces.json", mid)
         broker = Broker.isolated_reader(instance, source)
-        plan = broker.plan(mid, nonce, call["app"], call["tool"], call["arguments"])
+        # A rejected/exhausted read must not keep allocating pending plan rows.
         store.reserve_tool(uid, mid, lease, "app", False)
+        plan = broker.plan(mid, nonce, call["app"], call["tool"], call["arguments"])
         result = broker.execute(mid, nonce, plan["request_id"])["result"]
     elif set(call) == {"command", "args"}:
         result = _owner(instance, store, uid, request, q)
     else:
-        raise Refused()
+        raise ToolError("invalid_arguments")
     source()  # Never release a tool result to an expired/reassigned lease.
     return {"untrusted": True, "result": result}
 
 
-def _owner(instance, store, uid, request, q):
-    mid, lease, call = request["id"], request["lease"], request["call"]
+def _leased_command(call):
     op, args = call["command"], call["args"]
-    arity = (READ_COMMANDS | WRITE_COMMANDS).get(op)
-    if (
-        not arity
-        or not isinstance(args, list)
-        or not arity[0] <= len(args) <= arity[1]
-        or not all(isinstance(arg, str) for arg in args)
-    ):
+    spec = COMMANDS.get(op) if isinstance(op, str) else None
+    if not spec or spec.isolated not in ("read", "write"):
         raise Refused()
+    try:
+        spec.validate_leased(args)
+    except ValueError, SystemExit:
+        raise ToolError("invalid_arguments") from None
+    return op, args, spec
+
+
+def _require_owner(instance, q):
     settings = MS.load(str(instance.config))
     scope = (
         MS.Scope.dm()
@@ -92,6 +74,12 @@ def _owner(instance, store, uid, request, q):
         or not settings.get("abilities.owner_commands", scope)
     ):
         raise Refused()
+
+
+def _owner(instance, store, uid, request, q):
+    mid, lease = request["id"], request["lease"]
+    op, args, spec = _leased_command(request["call"])
+    _require_owner(instance, q)
     session = ToolSession(str(instance.state))
     api = session.api
 
@@ -102,31 +90,77 @@ def _owner(instance, store, uid, request, q):
     session.api = leased_api
     nonce = _nonce(session.owner_items_file, mid, record=True)
     session.token = session.load_token()
-    cli = CommandCLI(session)
-    if op in ("resolve-channel", "list-threads"):
-        if q["kind"] != "mention" or args[0] != q["guild_id"]:
+    lines = []
+    cli = CommandCLI(session, emit=lines.append)
+    reserve = partial(store.reserve_tool, uid, mid, lease, "discord")
+    guard = _guard_for(cli, q, request, nonce, reserve)
+    try:
+        handler, _ = cli.commands[op]
+        handler(args, guard)
+    except Refused:
+        raise
+    except Exception, SystemExit:
+        raise ToolError("execution_failed") from None
+    text = cli.session.scrub("\n".join(lines))
+    return json.loads(text) if spec.json_output else text
+
+
+def _guard_for(cli, q, request, nonce, reserve):
+    op, args = request["call"]["command"], request["call"]["args"]
+    writes = COMMANDS[op].isolated == "write"
+    try:
+        authorized = cli.auth.authorize_command(op, request["id"], nonce)
+        if op in ("resolve-channel", "list-threads") and (
+            q["kind"] != "mention" or args[0] != q["guild_id"]
+        ):
             raise Refused()
+        if not writes:
+            reserve(False)
         if op == "list-threads":
-            cli.auth.authorize_command(op, mid, nonce)(snowflake(args[1]))
-    # Runs in a dedicated subprocess: stdout capture cannot intercept monitor logs.
-    output = io.StringIO()
-    store.reserve_tool(uid, mid, lease, "discord", op in WRITE_COMMANDS)
-    with contextlib.redirect_stdout(output):
-        if cli.main(["discord-api", "--for", mid, "--nonce", nonce, op, *args]) != 0:
-            raise Refused()
-    text = session.scrub(output.getvalue())
-    return json.loads(text) if op in JSON_COMMANDS else text
+            authorized(args[1])
+    except SystemExit:
+        raise Refused() from None
+
+    def guard(cid):
+        try:
+            authorized(cid)
+        except SystemExit:
+            raise Refused() from None
+        if writes:
+            reserve(True)
+
+    return guard
 
 
 def run_helper(uid, req):
     path = Path(__file__).resolve().parents[2] / "bin/assignment-tool.py"
-    result = subprocess.run(
-        [sys.executable, "-I", str(path)],
-        input=encode([uid, req]),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        timeout=TOOL_TIMEOUT,
-    )
-    if result.returncode or len(result.stdout) > MAX_PACKET:
-        raise Refused()
-    return json.loads(result.stdout)
+    with tempfile.TemporaryFile() as result:
+        fd = result.fileno()
+        try:
+            child = subprocess.run(
+                [sys.executable, "-I", str(path), str(fd)],
+                pass_fds=(fd,),
+                input=encode([uid, req]),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=TOOL_TIMEOUT,
+            )
+        except subprocess.TimeoutExpired:
+            raise ToolError("execution_failed") from None
+        result.seek(0)
+        data = result.read(MAX_PACKET + 1)
+    if child.returncode or len(data) > MAX_PACKET:
+        raise ToolError("result_unavailable")
+    try:
+        packet = json.loads(data)
+        if isinstance(packet, dict) and set(packet) == {"error"}:
+            raise ToolError(packet["error"])
+        if (
+            isinstance(packet, dict)
+            and set(packet) == {"result", "untrusted"}
+            and packet["untrusted"] is True
+        ):
+            return packet
+    except UnicodeError, json.JSONDecodeError:
+        pass
+    raise ToolError("result_unavailable")

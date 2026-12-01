@@ -13,12 +13,33 @@ from muse_discord.work_packet import MAX_PACKET, assignment_response, encode
 
 LEASE_SECONDS = 600
 MAX_REPLY_BYTES = 32 * 1024
+MAX_TOOL_READS = 8
 TOKEN_BYTES = 32
 ACTIVE = "('ready','leased','submitted')"
 
 
 class Refused(ValueError):
     """A result did not match a current assignment."""
+
+
+# Only fixed codes cross the worker boundary. Never echo provider errors or user arguments.
+TOOL_ERRORS = frozenset(
+    {
+        "invalid_arguments",
+        "refused",
+        "read_limit",
+        "write_spent",
+        "busy",
+        "execution_failed",
+        "result_unavailable",
+    }
+)
+
+
+class ToolError(Refused):
+    def __init__(self, code):
+        self.code = code if isinstance(code, str) and code in TOOL_ERRORS else "refused"
+        super().__init__(self.code)
 
 
 class OutcomeUnknown(Exception):
@@ -80,7 +101,9 @@ class WorkStore:
             db.execute("CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status, due)")
             db.execute("""CREATE TABLE IF NOT EXISTS tool_use (
                 job TEXT PRIMARY KEY REFERENCES jobs(id), family TEXT NOT NULL,
-                mutated INTEGER NOT NULL)""")
+                mutated INTEGER NOT NULL, reads INTEGER NOT NULL DEFAULT 0)""")
+            if "reads" not in {row["name"] for row in db.execute("PRAGMA table_info(tool_use)")}:
+                db.execute("ALTER TABLE tool_use ADD COLUMN reads INTEGER NOT NULL DEFAULT 0")
             db.execute("""CREATE TABLE IF NOT EXISTS parts (
                 job TEXT NOT NULL REFERENCES jobs(id), ordinal INTEGER NOT NULL,
                 body TEXT NOT NULL, nonce TEXT NOT NULL, started REAL, receipt TEXT,
@@ -176,14 +199,22 @@ class WorkStore:
         # a Discord tool context that could publish elsewhere, even after reissue.
         with self.transaction() as db:
             self._leased(db, uid, mid, lease)
-            ok = db.execute(
-                """INSERT INTO tool_use VALUES(?,?,?) ON CONFLICT(job) DO UPDATE
-                SET mutated=max(mutated,excluded.mutated) WHERE family=excluded.family
-                AND NOT (mutated AND excluded.mutated)""",
-                (mid, family, int(mutates)),
-            ).rowcount
-            if not ok:
+            db.execute(
+                "INSERT INTO tool_use(job,family,mutated) VALUES(?,?,0) "
+                "ON CONFLICT(job) DO NOTHING",
+                (mid, family),
+            )
+            row = db.execute("SELECT * FROM tool_use WHERE job=?", (mid,)).fetchone()
+            if row["family"] != family:
                 raise Refused()
+            if mutates and row["mutated"]:
+                raise ToolError("write_spent")
+            if not mutates and row["reads"] >= MAX_TOOL_READS:
+                raise ToolError("read_limit")
+            db.execute(
+                "UPDATE tool_use SET mutated=max(mutated,?),reads=reads+? WHERE job=?",
+                (int(mutates), int(not mutates), mid),
+            )
 
     def submit(self, uid, mid, lease, text, **options):
         if set(options) - {"target", "reminder"}:
