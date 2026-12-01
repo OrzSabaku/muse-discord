@@ -430,6 +430,43 @@ servers:
 
 
 class IsolatedPosting(Base):
+    def test_restart_after_unknown_send_allows_next_slot_without_reposting(self):
+        import tempfile
+        from unittest.mock import patch
+
+        from isolated_harness import isolated_queue
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = isolated_queue(self.m, tmp)
+            store.clock = lambda: self.now
+            slot = self.heartbeat("public")
+            lease = store.claim(1)
+            cid = slot["proactive"]["targets"][0]["channel_id"]
+            store.submit(1, lease["id"], lease["lease"], "first", target=cid)
+            # Crash after Discord accepted the message but before persisting its ID.
+            post = self.m.api_post
+
+            def interrupt(path, body):
+                post(path, body)
+                raise SystemExit()
+
+            with patch.object(self.m, "api_post", interrupt), self.assertRaises(SystemExit):
+                self.m._send_outbox(self.st)
+            self.m.PRO = self.m.load_proactive(self.m._proactive_context)
+            self.m.PRO.clock = lambda: self.now
+            store = isolated_queue(self.m, tmp)
+            store.clock = lambda: self.now
+            self.now += HOUR
+            self.m._send_outbox(self.st)
+            with store.transaction(write=False) as db:
+                self.assertEqual(
+                    db.execute("SELECT status FROM jobs WHERE id=?", (lease["id"],)).fetchone()[0],
+                    "unknown",
+                )
+            self.assertIsNotNone(self.heartbeat("public"), self.out)
+            self.assertNotEqual(store.claim(1)["id"], lease["id"])
+            self.assertEqual(len(self.sends(cid)), 1)
+
     def test_isolated_slot_binds_candidate_and_records_confirmed_receipt(self):
         import tempfile
 
