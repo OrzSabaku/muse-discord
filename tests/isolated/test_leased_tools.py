@@ -184,6 +184,43 @@ class Tools(unittest.TestCase):
             with self.assertRaisesRegex(ToolError, "write_spent"):
                 self.call(send)
 
+    def check_author_before_spending_write(self, command, method, *extra_args):
+        self.claim()
+        other_path = f"/channels/{CID}/messages/{OTHER}"
+        own_path = f"/channels/{CID}/messages/{MID}"
+
+        def api(verb, path, data=None):
+            if verb == method:
+                self.assertEqual(path, own_path)
+                # The reservation must already be durable when Discord is called.
+                with self.assertRaisesRegex(ToolError, "write_spent"):
+                    self.store.reserve_tool(1, MID, self.token, "discord", "check_write")
+                raise TimeoutError()
+            if path == other_path:
+                return {"author": {"id": OWNER}}
+            if path == own_path:
+                return {"author": {"id": CID}}
+            return {"id": CID, "type": 0}
+
+        with patch.object(ToolSession, "api", side_effect=api) as transport:
+            with self.assertRaises(Refused) as refused:
+                self.call({"command": command, "args": [CID, OTHER, *extra_args]})
+            self.assertNotIsInstance(refused.exception, ToolError)
+            self.assertTrue(all(c.args[0] == "GET" for c in transport.call_args_list))
+
+            call = {"command": command, "args": [CID, MID, *extra_args]}
+            with self.assertRaisesRegex(ToolError, "execution_failed"):
+                self.call(call)
+            with self.assertRaisesRegex(ToolError, "write_spent"):
+                self.call(call)
+            self.assertEqual(sum(c.args[0] == method for c in transport.call_args_list), 1)
+
+    def test_edit_authorization_precedes_write_reservation(self):
+        self.check_author_before_spending_write("edit", "PATCH", "changed")
+
+    def test_delete_own_authorization_precedes_write_reservation(self):
+        self.check_author_before_spending_write("delete-own", "DELETE")
+
     def test_read_quota_survives_reassignment_and_restart(self):
         self.claim()
         with patch.object(

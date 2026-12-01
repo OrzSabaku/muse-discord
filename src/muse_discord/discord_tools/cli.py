@@ -26,6 +26,10 @@ HISTORY_REQUIRED_ARGUMENTS = 2  # channel, limit; optional before-id follows
 ALLOWED_MENTIONS = {"parse": ["users"]}
 
 
+class MessageAuthorRefused(SystemExit):
+    """The target message was not sent by the bot."""
+
+
 @dataclass(frozen=True)
 class CommandSpec:
     arguments: str  # '?' denotes an optional trailing argument
@@ -218,29 +222,33 @@ class CommandCLI:
         self.session.api("DELETE", f"/channels/{cid}/messages/pins/{mid}")
         self.emit(f"unpinned {mid}")
 
-    def cmd_edit(self, args, guard):
+    def cmd_edit(self, args, guard, *, before_write=None):
         """edit <channel_id> <message_id> <text> -- edit ONLY the bot's message."""
         cid, mid, text = snowflake(args[0]), snowflake(args[1]), args[2]
         guard(cid)
-        m = self.session.api("GET", f"/channels/{cid}/messages/{mid}")
-        if (m.get("author") or {}).get("id") != self.session.bot_id():
-            raise SystemExit("Refusing: that message was not sent by the bot.")
-        self.session.api(
-            "PATCH",
-            f"/channels/{cid}/messages/{mid}",
-            {"content": self.session.scrub(text), "allowed_mentions": ALLOWED_MENTIONS},
-        )
+        path = f"/channels/{cid}/messages/{mid}"
+        self._require_bot_message(path)
+        payload = {"content": self.session.scrub(text), "allowed_mentions": ALLOWED_MENTIONS}
+        if before_write is not None:
+            before_write()
+        self.session.api("PATCH", path, payload)
         self.emit(f"edited {mid}")
 
-    def cmd_delete_own(self, args, guard):
+    def cmd_delete_own(self, args, guard, *, before_write=None):
         """delete-own <channel_id> <message_id> -- delete ONLY the bot's message."""
         cid, mid = snowflake(args[0]), snowflake(args[1])
         guard(cid)
-        m = self.session.api("GET", f"/channels/{cid}/messages/{mid}")
-        if (m.get("author") or {}).get("id") != self.session.bot_id():
-            raise SystemExit("Refusing: that message was not sent by the bot.")
-        self.session.api("DELETE", f"/channels/{cid}/messages/{mid}")
+        path = f"/channels/{cid}/messages/{mid}"
+        self._require_bot_message(path)
+        if before_write is not None:
+            before_write()
+        self.session.api("DELETE", path)
         self.emit(f"deleted {mid}")
+
+    def _require_bot_message(self, path):
+        m = self.session.api("GET", path)
+        if (m.get("author") or {}).get("id") != self.session.bot_id():
+            raise MessageAuthorRefused("Refusing: that message was not sent by the bot.")
 
     def cmd_get_messages(self, args, guard):
         """get-messages <channel_id> [limit] [before_id] -- JSON history, oldest first."""

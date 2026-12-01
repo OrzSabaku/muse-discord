@@ -8,13 +8,14 @@ from functools import partial
 from pathlib import Path
 
 from muse_discord import muse_settings as MS
-from muse_discord.discord_tools.cli import COMMANDS, CommandCLI
+from muse_discord.discord_tools.cli import COMMANDS, CommandCLI, MessageAuthorRefused
 from muse_discord.discord_tools.session import ToolSession
 from muse_discord.external_apps.broker import Broker
 from muse_discord.work_packet import MAX_PACKET, encode
 from muse_discord.work_store import Refused, ToolError
 
 TOOL_TIMEOUT = 75
+AUTHOR_CHECKED_WRITES = {"edit", "delete-own"}
 
 
 def _nonce(path, mid, *, record=False):
@@ -38,7 +39,7 @@ def execute(instance, store, uid, request):
         nonce = _nonce(instance.state / "owner_dm_nonces.json", mid)
         broker = Broker.isolated_reader(instance, source)
         # A rejected/exhausted read must not keep allocating pending plan rows.
-        store.reserve_tool(uid, mid, lease, "app", False)
+        store.reserve_tool(uid, mid, lease, "app", "read")
         plan = broker.plan(mid, nonce, call["app"], call["tool"], call["arguments"])
         result = broker.execute(mid, nonce, plan["request_id"])["result"]
     elif set(call) == {"command", "args"}:
@@ -96,7 +97,12 @@ def _owner(instance, store, uid, request, q):
     guard = _guard_for(cli, q, request, nonce, reserve)
     try:
         handler, _ = cli.commands[op]
-        handler(args, guard)
+        if op in AUTHOR_CHECKED_WRITES:
+            handler(args, guard, before_write=partial(reserve, "write"))
+        else:
+            handler(args, guard)
+    except MessageAuthorRefused:
+        raise Refused() from None
     except Refused:
         raise
     except Exception, SystemExit:
@@ -115,7 +121,7 @@ def _guard_for(cli, q, request, nonce, reserve):
         ):
             raise Refused()
         if not writes:
-            reserve(False)
+            reserve("read")
         if op == "list-threads":
             authorized(args[1])
     except SystemExit:
@@ -127,7 +133,8 @@ def _guard_for(cli, q, request, nonce, reserve):
         except SystemExit:
             raise Refused() from None
         if writes:
-            reserve(True)
+            # Keep the tool family and spent-slot checks before the message lookup.
+            reserve("check_write" if op in AUTHOR_CHECKED_WRITES else "write")
 
     return guard
 

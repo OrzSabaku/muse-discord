@@ -8,6 +8,7 @@ import sqlite3
 import time
 from contextlib import closing, contextmanager
 from pathlib import Path
+from typing import Literal
 
 from muse_discord.work_packet import MAX_PACKET, assignment_response, encode
 
@@ -194,7 +195,7 @@ class WorkStore:
         with self.transaction(write=False) as db:
             return self._leased(db, uid, mid, lease)
 
-    def reserve_tool(self, uid, mid, lease, family, mutates):
+    def reserve_tool(self, uid, mid, lease, family, use: Literal["read", "write", "check_write"]):
         # Calendar results belong only in the source DM. Never mix them with
         # a Discord tool context that could publish elsewhere, even after reissue.
         with self.transaction() as db:
@@ -207,13 +208,15 @@ class WorkStore:
             row = db.execute("SELECT * FROM tool_use WHERE job=?", (mid,)).fetchone()
             if row["family"] != family:
                 raise Refused()
-            if mutates and row["mutated"]:
+            if use != "read" and row["mutated"]:
                 raise ToolError("write_spent")
-            if not mutates and row["reads"] >= MAX_TOOL_READS:
+            if use == "read" and row["reads"] >= MAX_TOOL_READS:
                 raise ToolError("read_limit")
+            if use == "check_write":
+                return
             db.execute(
                 "UPDATE tool_use SET mutated=max(mutated,?),reads=reads+? WHERE job=?",
-                (int(mutates), int(not mutates), mid),
+                (int(use == "write"), int(use == "read"), mid),
             )
 
     def submit(self, uid, mid, lease, text, **options):
