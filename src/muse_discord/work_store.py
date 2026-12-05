@@ -100,6 +100,8 @@ class WorkStore:
                 status TEXT NOT NULL DEFAULT 'ready', uid INTEGER, digest BLOB, expires REAL,
                 result TEXT, retry TEXT, due REAL NOT NULL DEFAULT 0, reason TEXT)""")
             db.execute("CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status, due)")
+            if "failures" not in {row["name"] for row in db.execute("PRAGMA table_info(jobs)")}:
+                db.execute("ALTER TABLE jobs ADD COLUMN failures INTEGER NOT NULL DEFAULT 0")
             db.execute("""CREATE TABLE IF NOT EXISTS tool_use (
                 job TEXT PRIMARY KEY REFERENCES jobs(id), family TEXT NOT NULL,
                 mutated INTEGER NOT NULL, reads INTEGER NOT NULL DEFAULT 0)""")
@@ -259,6 +261,17 @@ class WorkStore:
                 "UPDATE jobs SET retry=?,due=? WHERE id=? AND status='submitted'",
                 (json.dumps(retry), retry["next"], mid),
             )
+
+    def record_delivery_failure(self, mid, reason):
+        with self.transaction() as db:
+            failures = db.execute(
+                "UPDATE jobs SET failures=failures+1,reason=? WHERE id=? RETURNING failures",
+                (reason, mid),
+            ).fetchone()[0]
+            started = db.execute(
+                "SELECT 1 FROM parts WHERE job=? AND started IS NOT NULL LIMIT 1", (mid,)
+            ).fetchone()
+            return failures, started is not None
 
     @staticmethod
     def _finish(db, mid, status, reason):

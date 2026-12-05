@@ -8,6 +8,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from http import HTTPStatus
+from sqlite3 import Error as SQLiteError
 from typing import Any, Protocol
 
 from muse_discord.conversation import Conversation
@@ -112,7 +113,7 @@ class OutboxDelivery:
             return
         try:
             self.send_payload(auth, payload)
-        except OutcomeUnknown, Stopping:
+        except OutcomeUnknown, Stopping, SQLiteError:
             raise
         except Exception as exc:
             self.record_failure(payload, exc)
