@@ -8,6 +8,7 @@ import hmac
 from collections.abc import Callable
 from dataclasses import dataclass
 from http import HTTPStatus
+from sqlite3 import Error as SQLiteError
 
 from muse_discord.message_models import DISCORD_MAX_CHARS, DeliveryOptions, SecretBlocked
 from muse_discord.proactive.model import (
@@ -54,7 +55,7 @@ class SlotDelivery:
             return None
         try:
             return self._decide(state, item, d, s, sid)
-        except OutcomeUnknown, Stopping:
+        except OutcomeUnknown, Stopping, SQLiteError:
             raise
         except Exception as e:
             print(f"Proactive: slot {sid}: {type(e).__name__}: {e}", flush=True)
@@ -165,7 +166,7 @@ class SlotDelivery:
             msgs = self.context.send_fragmented(
                 cid, parts, None, (), delivery=DeliveryOptions(mentions=mentions, nonce=sid)
             )
-        except OutcomeUnknown, Stopping:
+        except OutcomeUnknown, Stopping, SQLiteError:
             raise
         except Exception as e:
             return self._send_failure(s, cid, now, e)

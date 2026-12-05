@@ -1,12 +1,17 @@
 """Convert a worker's text result into a monitor-addressed reply for normal policy checks."""
 
+import errno
 import json
+import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from muse_discord.message_models import Settlement
 from muse_discord.reply_delivery import SEND_RETRY_SECS
 from muse_discord.work_store import OutcomeUnknown, Stopping, WorkStore
+
+MAX_DELIVERY_FAILURES = 3
+STORAGE_ERRORS = {errno.ENOSPC, errno.EDQUOT, errno.EIO, errno.EROFS}
 
 
 @dataclass
@@ -80,38 +85,79 @@ class WorkOutbox:
             item["_retry"] = json.loads(row["retry"])
         return item
 
-    def _process(self, state, row, index):
-        mid, cid = row["id"], row["channel"]
-        item = self._item(state, row)
-        batch = Batch(state, self.store.clock(), index, row["kind"])
+    def _check_send_window(self, mid):
         with self.store.transaction(write=False) as db:
             unresolved = db.execute(
                 "SELECT min(started) FROM parts WHERE job=? AND receipt IS NULL", (mid,)
             ).fetchone()[0]
+        if unresolved is not None and not 0 <= self.store.clock() - unresolved < SEND_RETRY_SECS:
+            raise OutcomeUnknown()
+
+    def _process(self, state, row, index):
+        mid = row["id"]
+        item = {"item": mid, "channel_id": row["channel"]}
+        batch = Batch(state, self.store.clock(), index, row["kind"])
         status, reason = "done", None
         try:
-            if (
-                unresolved is not None
-                and not 0 <= self.store.clock() - unresolved < SEND_RETRY_SECS
-            ):
-                raise OutcomeUnknown()
+            item = self._item(state, row)
+            self._check_send_window(mid)
             self.deliver(batch, item)
         except Stopping:
             return
         except OutcomeUnknown:
             status, reason = "unknown", "Discord send outcome unknown"
+        except sqlite3.Error:
+            # Shared storage failures belong to the monitor's Outbox phase alert.
+            raise
+        except Exception as exc:
+            if isinstance(exc, OSError) and exc.errno in STORAGE_ERRORS:
+                raise
+            reason = f"delivery failed: {type(exc).__name__}"
+            self._delivery_failure(state, item, mid, reason)
+            return
+        else:
+            outcome = self._delivered(state, batch, item, mid)
+            if outcome is None:
+                return  # deferred for a nonce retry inside the window
+            status, reason = outcome
+        self._finish(state, item, mid, status, reason)
+
+    def _delivered(self, state, batch, item, mid):
+        """Terminal status for a delivery that returned normally, or None
+        when the job stays submitted for a nonce retry inside the window."""
+        unresolved = self._unresolved_send(mid)
+        if batch.remaining and not unresolved:
+            self.store.defer(mid, item["_retry"])
+            return None
+        if unresolved and (batch.remaining or batch.settled):
+            # A part was journaled as started but never receipted, and the
+            # delivery layer either scheduled a retry or gave up on it: the
+            # post may have landed, so this must end as unknown, not as a
+            # clean failure with its send records discarded.
+            return "unknown", "Discord send outcome unknown"
+        if batch.rejects or not batch.settled:
+            return "rejected", "monitor refused reply"
+        if any(hold.get("qid") == mid for hold in state.get("holds", {}).values()):
+            return "held", None
+        return "done", None
+
+    def _unresolved_send(self, mid):
+        with self.store.transaction(write=False) as db:
+            return (
+                db.execute(
+                    "SELECT 1 FROM parts WHERE job=? AND started IS NOT NULL "
+                    "AND receipt IS NULL LIMIT 1",
+                    (mid,),
+                ).fetchone()
+                is not None
+            )
+
+    def _finish(self, state, item, mid, status, reason):
+        if status == "unknown":
             # Includes burst fragments: reconciliation must not turn an unknown
             # send into a separate, newly generated reply to another fragment.
             self.settle(state, item, outcome=Settlement("skipped", reason, replied=True))
-            print(f"Unconfirmed Discord send: channel={cid} item={mid}; not requeued.", flush=True)
-        else:
-            if batch.remaining:
-                self.store.defer(mid, item["_retry"])
-                return
-            if batch.rejects or not batch.settled:
-                status, reason = "rejected", "monitor refused reply"
-            elif any(hold.get("qid") == mid for hold in state.get("holds", {}).values()):
-                status = "held"
+            print(f"Unconfirmed Discord send: item={mid}; not requeued.", flush=True)
         # Save normal policy effects before discarding confirmed receipts.
         self.checkpoint(state)
         self.store.finish(mid, status, reason)
@@ -121,3 +167,12 @@ class WorkOutbox:
             state.get("hold_released", {}).pop(item["_hold"], None)
         self.publish(state)
         self.checkpoint(state)
+
+    def _delivery_failure(self, state, item, mid, reason):
+        failures, started = self.store.record_delivery_failure(mid, reason)
+        print(f"Outbox item={mid} attempt={failures}: {reason}", flush=True)
+        if started:
+            self._finish(state, item, mid, "unknown", reason)
+        elif failures >= MAX_DELIVERY_FAILURES:
+            self.settle(state, item, outcome=Settlement("skipped", reason))
+            self._finish(state, item, mid, "rejected", reason)
