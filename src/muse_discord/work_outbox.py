@@ -116,14 +116,41 @@ class WorkOutbox:
             self._delivery_failure(state, item, mid, reason)
             return
         else:
-            if batch.remaining:
-                self.store.defer(mid, item["_retry"])
-                return
-            if batch.rejects or not batch.settled:
-                status, reason = "rejected", "monitor refused reply"
-            elif any(hold.get("qid") == mid for hold in state.get("holds", {}).values()):
-                status = "held"
+            outcome = self._delivered(state, batch, item, mid)
+            if outcome is None:
+                return  # deferred for a nonce retry inside the window
+            status, reason = outcome
         self._finish(state, item, mid, status, reason)
+
+    def _delivered(self, state, batch, item, mid):
+        """Terminal status for a delivery that returned normally, or None
+        when the job stays submitted for a nonce retry inside the window."""
+        unresolved = self._unresolved_send(mid)
+        if batch.remaining and not unresolved:
+            self.store.defer(mid, item["_retry"])
+            return None
+        if unresolved and (batch.remaining or batch.settled):
+            # A part was journaled as started but never receipted, and the
+            # delivery layer either scheduled a retry or gave up on it: the
+            # post may have landed, so this must end as unknown, not as a
+            # clean failure with its send records discarded.
+            return "unknown", "Discord send outcome unknown"
+        if batch.rejects or not batch.settled:
+            return "rejected", "monitor refused reply"
+        if any(hold.get("qid") == mid for hold in state.get("holds", {}).values()):
+            return "held", None
+        return "done", None
+
+    def _unresolved_send(self, mid):
+        with self.store.transaction(write=False) as db:
+            return (
+                db.execute(
+                    "SELECT 1 FROM parts WHERE job=? AND started IS NOT NULL "
+                    "AND receipt IS NULL LIMIT 1",
+                    (mid,),
+                ).fetchone()
+                is not None
+            )
 
     def _finish(self, state, item, mid, status, reason):
         if status == "unknown":
