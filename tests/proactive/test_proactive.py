@@ -1176,6 +1176,36 @@ class Hook(unittest.TestCase):
 
 
 class PublicationRecovery(Base):
+    def test_slot_save_failure_blocks_publication_until_recovery(self):
+        m, pro = self.m, self.m.PRO
+        store = pro.store
+        write = store.write_private
+
+        def fail_slot_save(path, body):
+            if path == store.path():
+                raise OSError("disk full")
+            write(path, body)
+
+        queue = mock.Mock(wraps=m._queue_files())
+        with mock.patch.object(m, "_queue_files", return_value=queue):
+            with mock.patch.object(store, "write_private", side_effect=fail_slot_save):
+                self.assertIsNone(self.heartbeat("private"))
+                slot = store.data()["slot"]
+                sid, nonce = slot["id"], slot["nonce"]
+                pro.tick(self.st, self.now + 31)
+                queue.edit.assert_not_called()
+                with open(m.PROACTIVE_NONCE_FILE) as f:
+                    self.assertNotIn(sid, json.load(f))
+
+            pro.tick(self.st, self.now + 62)
+            store._data = None  # reload after successful publication
+            pro.tick(self.st, self.now + 93)
+            queue.edit.assert_called_once()
+            self.assertEqual([q["message_id"] for q in queue.load()], [sid])
+            self.assertEqual(store.data()["slot"]["nonce"], nonce)
+            with open(m.PROACTIVE_NONCE_FILE) as f:
+                self.assertEqual(json.load(f), {sid: nonce})
+
     def test_locked_heartbeat_is_published_once_after_reload(self):
         m, pro = self.m, self.m.PRO
         with open(m.LOCK_FILE, "a") as holder, mock.patch.object(m, "LOCK_WAIT_SECS", 0):

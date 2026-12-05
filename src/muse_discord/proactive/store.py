@@ -93,15 +93,18 @@ class ProactiveStore:
         p = self.path()
         return self.readonly or bool(glob.glob(glob.escape(p) + ".bad-*"))
 
-    def save(self):
+    def save(self) -> bool:
         if self.readonly:
-            return
+            return False
         try:
             self.write_private(self.path(), self.data())
             self.dirty = False
             self.flushed = self.clock()
+            return True
         except OSError as e:
+            self.dirty = True
             print(f"Could not write proactive.json: {e}", flush=True)
+            return False
 
     def hook_nonces(self):
         """{slot id: nonce} for the wake hook: the live, unspent slot
@@ -123,14 +126,16 @@ class ProactiveStore:
         except Exception:
             return set()
 
-    def write_nonces(self):
+    def write_nonces(self) -> bool:
         """proactive_nonce.json (mode 600, the wake hook's): written when
         it changes."""
         body = self.hook_nonces()
         if body == self._nonce_written:
-            return
+            return True
         try:
             self.write_private(self.nonce_path(), body)
             self._nonce_written = body
+            return True
         except OSError as e:
             print(f"Could not write proactive_nonce.json: {e}", flush=True)
+            return False

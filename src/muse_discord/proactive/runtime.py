@@ -52,27 +52,23 @@ class Proactive:
     def make_slot(self, state, targets, now):
         d = self.store.data()
         slot, item = self.prompts.build(state, targets, now)
-        sid = slot["id"]
         d["slot"] = slot
         d["side"] = "public" if targets[0]["type"] == "channel" else "private"
-        self.store.save()  # the slot (and its nonce) first,
-        self.store.write_nonces()  # then the hook's nonce file,
-        self.publish_slot()  # then the queue (retried by upkeep if busy)
-        print(
-            f"Heartbeat: {len(targets)} place(s) or people it may reach out to; queued slot {sid}.",
-            flush=True,
-        )
-        return item
+        return item if self.publish_slot() else None
 
     def publish_slot(self):
-        """Retry a saved slot item without changing its nonce or heartbeat deadline."""
+        """Save a pending slot before publishing its nonce and then its queue item."""
         slot = self.store.data().get("slot") or {}
         item = slot.get("pending_item")
-        if item is None:
-            return
+        if item is not None and not self.store.save():
+            return False  # Upkeep retries this same item, nonce and heartbeat deadline.
+        if not self.store.write_nonces() or item is None:
+            return False
         self.context.queue_edit(add=[item])
         slot.pop("pending_item", None)
         self.store.save()
+        print(f"Heartbeat: queued slot {slot['id']}.", flush=True)
+        return True
 
     def end_slot(self, state, why):
         d = self.store.data()
@@ -144,7 +140,6 @@ class Proactive:
                 self.end_slot(state, "used")
             elif not s.get("spent") and now > s.get("expires", 0):
                 self.end_slot(state, "expired unanswered")
-        self.store.write_nonces()  # (after a restart, say; only when it changed)
         self.publish_slot()
         self.drop_orphans()
         if self.store.alert and self.context.notify_owners(self.store.alert):
