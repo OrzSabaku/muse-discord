@@ -72,6 +72,25 @@ class MuseBridge(unittest.TestCase):
             elif expected == "private":
                 self.assertIn("may use", context["memory_instruction"])
 
+    def test_public_summary_updates_and_never_falls_back_to_full_memory(self):
+        public = self.root / "memory-public.md"
+        self.policy = "public-only"
+        for i, content in enumerate((None, b"approved", b"\xff", b"x" * MAX_PACKET)):
+            if content is None:
+                public.unlink()
+            else:
+                public.write_bytes(content)
+            context = self.claim(str(i), "everything")["context"]
+            self.assertEqual(context["memory_policy"], "public-only")
+            self.assertEqual(context.get("memory"), "approved" if content == b"approved" else None)
+            self.assertIn("If absent, use no personal memory", context["memory_instruction"])
+
+    def test_everything_does_not_require_a_copy_of_muse_memory(self):
+        (self.root / "memory-full.md").unlink()
+        context = self.claim("123", "everything")["context"]
+        self.assertEqual(context["memory_policy"], "everything")
+        self.assertNotIn("memory", context)
+
     def test_missing_scope_and_multiple_targets_default_to_no_memory(self):
         for job in ({"kind": "mention", "channel_id": "456"}, {"kind": "proactive"}):
             fields = self.enrich()(job)

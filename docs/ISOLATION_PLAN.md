@@ -31,6 +31,12 @@ A の実行環境では、自動で読み込む記憶、過去の会話、ファ
 
 Discord の送信処理、リース、`work.sqlite` の形式は方式に依存させない。A に必要な実行環境を Muse 側でどう用意できるかは、別途検証する。
 
+### メモリ要約の管理方針
+
+長期メモリの正本は Muse に置く。所有者が公開を認めた情報だけを `memory-public.md` に手動で記入する。全文の複製や自動同期は行わない。`memory-full.md` は `everything` 向けの任意の補足とし、通常は配置しない。
+
+A への移行後も、`public-only` では同じ公開要約を使う。公開用の実行環境からは Muse の私的な記憶と `memory-full.md` を参照できないようにする。要約がない場合やサイズ制限で省略した場合も、参照範囲を広げない。詳しくは[文脈とメモリの公開範囲](ISOLATED_MONITOR.md#文脈とメモリの公開範囲)を参照。
+
 ## 1. 実機検証の結果（#20、確認済み）
 
 [本人 DM の実機検証](https://github.com/OrzSabaku/muse-discord/pull/28#issuecomment-7656145977)では、通常の返信が8.0秒、`get-messages` の取得結果を使った返信が23.8秒で届いた。`abilities.owner_commands` が `off` のときは操作を拒否し、`on` にすると本人 DM で実行できた。`owner_command` が付かないサーバーメンションでは引き続き拒否した。
