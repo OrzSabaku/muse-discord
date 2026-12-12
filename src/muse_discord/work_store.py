@@ -10,13 +10,14 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Literal
 
-from muse_discord.work_packet import MAX_PACKET, assignment_response, encode
+from muse_discord.work_packet import MAX_PACKET, assignment_response, encode, valid_reply_text
 
 LEASE_SECONDS = 600
-MAX_REPLY_BYTES = 32 * 1024
+BRIDGE_RETRY_SECONDS = 30
 MAX_TOOL_READS = 8
 TOKEN_BYTES = 32
 ACTIVE = "('ready','leased','submitted')"
+OPTIONAL_CONTEXT = ("memory", "persona", "style_notes", "history", "burst_fragments", "reply_to")
 
 
 class Refused(ValueError):
@@ -51,7 +52,7 @@ class Stopping(Exception):
     pass
 
 
-def _assignment(row, token, expires):
+def _assignment(row, token, expires, enrich):
     q = json.loads(row["payload"])
     # Only message context. Never export owner/command grants or local file paths.
     context = {
@@ -77,7 +78,15 @@ def _assignment(row, token, expires):
         context["can_remind"] = (q.get("watches") or {}).get("can_set") is True
         context["channel_id"] = q["channel_id"]
         context["external_apps"] = q.get("external_apps", {"eligible": False})
-    for optional in ("history", "burst_fragments", "reply_to", None):
+    if enrich:
+        for key, value in enrich(q).items():
+            if value is None:
+                context.setdefault("omitted", []).append(key)
+            else:
+                context[key] = value
+    for optional in (*OPTIONAL_CONTEXT, None):
+        if optional and optional not in context:
+            continue
         if len(encode(assignment_response(assignment))) <= MAX_PACKET:
             return assignment
         if optional in context:
@@ -156,7 +165,10 @@ class WorkStore:
                 ).rowcount
             return count
 
-    def claim(self, uid):
+    def claim(self, uid, enrich=None):
+        # Context assembly (operator files, live settings) belongs to the
+        # caller; the store only merges the prepared fields. ``enrich`` is
+        # built before this call, outside the SQLite write lock.
         # Release the write lock between rejected jobs.
         while True:
             with self.transaction() as db:
@@ -164,18 +176,19 @@ class WorkStore:
                 row = db.execute(
                     """SELECT id,payload FROM jobs
                     WHERE kind IN ('mention','dm','reminder','watch-met','proactive')
-                    AND (status='ready' OR (status='leased' AND expires<=?))
+                    AND ((status='ready' AND due<=?) OR (status='leased' AND expires<=?))
                     ORDER BY rowid LIMIT 1""",
-                    (now,),
+                    (now, now),
                 ).fetchone()
                 if row is None:
                     return None
                 token = secrets.token_hex(TOKEN_BYTES)
                 expires = now + LEASE_SECONDS
-                assignment = _assignment(row, token, expires)
+                assignment = _assignment(row, token, expires, enrich)
                 if assignment is not None:
                     db.execute(
-                        "UPDATE jobs SET status='leased',uid=?,digest=?,expires=? WHERE id=?",
+                        "UPDATE jobs SET status='leased',uid=?,digest=?,expires=?,"
+                        "due=0,reason=NULL WHERE id=?",
                         (uid, hashlib.sha256(token.encode()).digest(), expires, row["id"]),
                     )
                     return assignment
@@ -196,6 +209,16 @@ class WorkStore:
     def leased_item(self, uid, mid, lease):
         with self.transaction(write=False) as db:
             return self._leased(db, uid, mid, lease)
+
+    def bridge_unavailable(self, uid, mid, lease):
+        with self.transaction() as db:
+            self._leased(db, uid, mid, lease)
+            db.execute(
+                "UPDATE jobs SET status='ready',uid=NULL,digest=NULL,expires=NULL,"
+                "reason='bridge unavailable',due=? WHERE id=?",
+                (self.clock() + BRIDGE_RETRY_SECONDS, mid),
+            )
+        print(f"Muse bridge unavailable; retry in {BRIDGE_RETRY_SECONDS}s: item={mid}", flush=True)
 
     def reserve_tool(self, uid, mid, lease, family, use: Literal["read", "write", "check_write"]):
         # Calendar results belong only in the source DM. Never mix them with
@@ -225,9 +248,7 @@ class WorkStore:
         if set(options) - {"target", "reminder"}:
             raise Refused()
         target = options.get("target")
-        if text is not None and (
-            not isinstance(text, str) or not text.strip() or len(text.encode()) > MAX_REPLY_BYTES
-        ):
+        if not valid_reply_text(text):
             raise Refused()
         with self.transaction() as db:
             q = self._leased(db, uid, mid, lease)

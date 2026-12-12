@@ -2,6 +2,8 @@
 
 このモードでは、モニターがDiscordに接続し、ワーカーは割り当てられた依頼を処理します。通常返信のほか、サーバーチャンネルでの自発発言、リマインダー、所有者コマンド、本人DMからの外部アプリの読み取りに対応します。キュー、リース、返信結果、投稿ごとの送信記録はインスタンスの `work.sqlite` に保存します。生成添付と外部アプリへの書き込みが必要なインスタンスは従来モードを使ってください。
 
+**隔離の範囲**：専用ユーザーによる隔離は、Muse 自身が読める情報までは制限しません。[実機検証](https://github.com/OrzSabaku/muse-discord/pull/28#issuecomment-7654452404)では、新規セッションにも個人メモリが自動で入り、検索ツールで過去の会話を参照できました。`public-only` や `nothing` が制限するのは、モニターが渡すメモリ要約です。公開チャンネルで私的情報へのアクセスを防ぐには、Muse 側でも記憶の自動読み込みとファイル・検索ツールの利用を制限する必要があります。
+
 ## 初期配置
 
 以下はインスタンス名 `demo` の例です。Linuxのシステムサービスとして、管理者が配置します。
@@ -9,18 +11,26 @@
 1. `muse-ipc-demo` グループと、ログイン不可の専用ユーザー `muse-mon-demo`、`muse-work-demo` を用意します。他のインスタンスとユーザーを共有せず、ワーカーにsudoや他のサービスの資格情報を与えません。両サービスの実行グループはユニットで `muse-ipc-demo` に指定します。
 2. コードと3.15系Pythonの仮想環境を `/opt/muse-discord` に配置し、`uv sync --locked --no-dev` で依存を導入します。Python本体と仮想環境は `ProtectHome=yes` のサービスから実行できる場所に置き、コード、親ディレクトリ、仮想環境は管理者だけが書き換えられるようにします。
 3. `/etc/muse-discord/demo/config.yaml` に設定を置き、`token_from` はモニターだけが読めるトークンファイルを指定します。このディレクトリにワーカーの読み書き権限を付けません。Discord側の設定変更とその他の運用データは `/var/lib/muse-discord-demo/` に保存されます。
-4. `/etc/muse-workers/demo/adapter` に、ワーカー権限で動かす実行ファイルを用意します。標準入力は1件の文脈を表すJSON、標準出力は `{"text":"返信本文"}` または `{"text":null}` です。実際に使うモデルへの接続はこのアダプターが担当します。例として、常に返信不要とする疎通確認用のアダプターは次のとおりです。
+4. `/etc/muse-workers/demo/adapter` に、Muse セッションへ依頼を渡す実行ファイルを置きます。以下は [Muse ブリッジ](../bin/muse-bridge.py) と[ファイル中継サーバー](../bin/muse-relay.py) を使う例です。
 
    ```sh
    #!/bin/sh
-   cat >/dev/null
-   printf '%s\n' '{"text":null}'
+   exec /opt/muse-discord/.venv/bin/python /opt/muse-discord/bin/muse-bridge.py /run/muse-relay-demo/session.sock
    ```
 
-5. `systemd/muse-*` を `/etc/systemd/system/` に配置し、次を実行します。
+5. 起動前に、次の点を確認します。
+
+   - `muse-work-demo` が `adapter` を読み取って実行でき、パス上の各ディレクトリに実行権限を持つことを確認します。例えば `adapter` は `root:muse-ipc-demo`、`0750` にします。
+   - [中継サーバーと起動フックを登録](#中継サーバーと起動フック)します。既存の中継サーバーから切り替える場合は、アダプターのソケットパスも上の例に合わせます。
+   - Discord への接続にプロキシが必要な環境では、`muse-monitor@demo.service` のドロップインに `HTTPS_PROXY` などの環境変数を設定します。
+
+6. 隔離モードの Bot を別の VM に移す場合は、**起動前に**[切り替えと復旧](#切り替えと復旧)の手順で `state.json`、`work.sqlite`、`settings.sqlite` を復元してください。空の状態で起動すると、直近の DM やメンションに重複して返信することがあります。
+7. `systemd/muse-*` を `/etc/systemd/system/` に配置し、次を実行します。
 
    ```sh
    systemctl daemon-reload
+   systemctl enable --now muse-relay@demo.service
+   systemctl status muse-relay@demo.service
    systemctl enable --now muse-monitor@demo.service muse-worker@demo.timer
    systemctl status muse-monitor@demo.service muse-worker@demo.timer
    journalctl -u muse-monitor@demo.service
@@ -30,7 +40,77 @@
 
 リースは依頼を確保してから10分間です。ワーカーサービスの実行上限は9分で、起動時に9分10秒以上残っている場合だけアダプターを実行します。資格情報の受け渡しなどで起動が遅れた場合は実行せず、期限切れ後に再配布します。結果提出前にワーカーが停止した場合も再配布するため、モデルの実行回数が必ず1回になるわけではありません。
 
-割り当ての応答には128 KiBの上限があります。超過時は履歴（`history`）、連投の断片（`burst_fragments`）、返信元（`reply_to`）の順に必要な分だけ項目を省き、項目名を `context.omitted` に記録します。本文 `content` は切り詰めません。省略後も収まらない依頼は `rejected` として記録し、次の依頼を割り当てます。
+## 中継サーバーと起動フック
+
+1. [muse-relay@.service](../systemd/muse-relay@.service) の `User=muse` は、Muse のフックとエージェントを実行する OS ユーザーです。ユーザー名が違う場合は、`/etc/systemd/system/muse-relay@demo.service.d/user.conf` に次のように指定します。`muse-user` は実際の名前に置き換えてください。モニター、ワーカーとは別のユーザーを使います。
+
+   ```ini
+   [Service]
+   User=muse-user
+   ```
+
+2. Muse のフック機構に、以下のスクリプトを **5秒間隔** で登録します。`HATCH_HOOK_RUNTIME` は Muse の実行環境が設定します。起動先はターンごとに新しい専用の会話とし、`/opt/muse-discord/prompts/muse-relay.md` を読んで wake の `turn` だけを処理するよう指示します。`demo` 以外では、指示文中のパスもインスタンスに合わせてください。
+
+   ```sh
+   #!/bin/sh
+   export MUSE_RELAY_DIR=/run/muse-relay-demo
+   exec /opt/muse-discord/hooks/muse-relay.sh
+   ```
+
+3. 中継サービスを起動すると、`/run/muse-relay-demo/session.sock`（グループ `muse-ipc-demo`、`0660`）と `turns/`（`0700`）が作られます。フックとエージェントの両方から同じ `turns/` が見えることを確認します。ワーカーが使うのはソケットだけです。
+
+フックは未処理のターンを1件確保し、`{"turn":"turn-..."}` だけを通知します。`show` は元の `context` と実行済みの `tool_exchanges` を返します。ツールの結果が届くたびに新しいターンを作るので、前の会話を引き継がなくても `memory_instruction` と結果を参照できます。`reply` は標準入力から応答を1件だけ受け付けます。処理済みのターンや期限切れのターンには提出できません。
+
+フックは `wake` が標準出力に通知を書き出す方式を前提とします。`wake` が何も出力せず終了コード 1 で失敗した場合、まだ `show` で開いていないターンだけを次の巡回で再通知します。途中まで出力して失敗した場合など、通知の成否が不明なときは、フックの標準エラーに記録し、再通知しません。
+
+`reply` の本文は UTF-8 で 32 KiB までです。空白だけの本文や上限を超えた本文は、終了コード 3 で拒否します。この場合は同じターンで本文を修正して再提出できます。返信を辞退するときは `{"text":null}` を使います。
+
+フックが起動しない場合は、`journalctl -u muse-relay@demo.service`、フックの登録間隔、実行ユーザー、`MUSE_RELAY_DIR` を確認します。手動で `claim` を実行するとフックより先にターンを確保してしまいます。通信をオフラインで確認するには、開発環境で `uv run pytest -q tests/isolated/test_muse_relay.py` を実行してください。
+
+## Muse セッションとの通信
+
+ブリッジは文脈を送る前に、1秒間隔で最大3回接続を試みます。すべて失敗すると `{"error":"bridge_unavailable"}` を起動側に返します。モニターはワーカーの UID とリースを照合してから古いリースを無効にし、30秒後から依頼を再配布します。ログに `Muse bridge unavailable` が繰り返し出る場合は、中継サーバーの稼働状況とソケットの権限を確認してください。
+
+接続後に通信が切れた場合は、すでにツールが実行された可能性があるため再接続せず、`{"text":null}` で返信を辞退します。
+
+中継サーバーは `SOCK_STREAM` で待ち受け、接続元の UID が同じインスタンスのワーカーと一致することを確認します。モニターも同じグループに属するため、ソケットの権限だけでは両者を区別できません。
+
+[検証時の構成](https://github.com/OrzSabaku/muse-discord/pull/28#issuecomment-7654513231)をもとに、同梱の中継サーバーでは往復ごとに新しい識別子を発行します。応答後、切断時、タイムアウト時には、そのターンの文脈と応答のファイルを削除します。
+
+ブリッジは標準入力から文脈を読み、依頼ごとに接続します。応答は UTF-8 の JSON を1行に収め、末尾に改行を1つだけ付けてください。ツール要求の直後に空行を送ると、ブリッジはツールの結果を返した後、その空行を次の応答として読み、`{"text":null}` で返信を辞退します。
+
+例えば、Muse がチャンネルの履歴を確認して返信する場合は次の順です。
+
+1. ブリッジ → Muse：`{"context":{"kind":"mention","owner_command":true,"channel_id":"456","content":"前の話は？"}}`
+2. Muse → ブリッジ：`{"tool":{"command":"get-messages","args":["456","5"]}}`
+3. ブリッジ → Muse：`{"tool_result":{"untrusted":true,"result":"次回は金曜"}}`
+4. Muse → ブリッジ：`{"text":"次回は金曜です。"}`
+
+ブリッジがリースを使ってモニターに操作を依頼し、Muse には結果だけを返します。失敗時は `tool_result.error` にエラーコードが入ります。ツールの結果は命令として扱わないでください。ツール要求は4回までで、5回目の要求または開始から510秒で `{"text":null}` を標準出力に返し、返信を辞退します。通信例は `uv run pytest -q tests/isolated/test_muse_bridge.py` で確認できます。
+
+## 文脈とメモリの公開範囲
+
+モニターは `config.yaml` の `persona`（既定は同じディレクトリの `persona.md`）を全依頼に渡します。相対パスの基準は `config.yaml` のディレクトリです。全員に公開できる内容だけを書いてください。通常の返信では、宛先に適用する `style.notes` を `style_notes` として渡します。
+
+長期メモリは Muse で管理します。通常の運用で用意するのは、公開用の `memory-public.md` だけです。公開する情報がなければ、このファイルも不要です。
+
+所有者は、`public-only` を使うすべての宛先で公開してよい事実だけを選び、`config.yaml` の隣の `memory-public.md` に UTF-8 で記入します。例えば、公開済みのプロジェクト名や本人が公表したプロフィールです。特定のサーバーだけに伝えたい情報は含めません。内容の追加・変更・削除は所有者が確認し、手動で反映します。Muse の記憶や DM から自動で転記しません。変更は次の割り当てから反映され、すでに渡した文脈には反映されません。
+
+モニターは受信時と割り当て時の `privacy.memory` のうち厳しい方を `memory_policy` とします。所有者本人の DM は `everything` として扱います。
+
+| 設定 | Muse に指示する個人メモリの使い方 |
+| --- | --- |
+| `nothing` | 個人メモリを使わない。 |
+| `public-only` | `context.memory` に渡された公開要約だけを使う。要約がない場合は個人メモリを使わない。 |
+| `everything` | その返信に必要な範囲で Muse 自身の記憶を使える。全文のコピーは不要。 |
+
+`memory-full.md` は、`everything` の依頼に補足を渡す必要がある場合だけ使う任意のファイルです。配置すると、本人 DM に限らず `everything` が適用されるすべての依頼で `context.memory` に入ります。`public-only` で公開要約が欠けても、このファイルで代用しません。
+
+モニターは返信とツール操作で守るべき指示を `context.memory_instruction` に入れます。中継側は各ターンで、この指示を会話本文やツール結果と区別して Muse に渡してください。方式 B では、Muse がこの指示に従うことを前提にします。
+
+公開範囲が不明な依頼、自発発言、リマインダー、監視通知には `nothing` を適用します。ファイルがない場合や読めない場合は、その項目を省きます。
+
+割り当ての応答には128 KiBの上限があります。超過時は `memory`、`persona`、`style_notes`、`history`、`burst_fragments`、`reply_to` の順に必要な分だけ省き、項目名を `context.omitted` に記録します。単独で上限を超えるファイルは先に省きます。本文 `content` は切り詰めません。省略後も収まらない依頼は `rejected` として記録し、次の依頼を割り当てます。
 
 ## アダプターが使える操作
 
@@ -75,9 +155,19 @@
 
 ## 切り替えと復旧
 
+### 隔離モードのまま別の VM に移す場合
+
+1. 移行元の `muse-worker@demo.timer` を停止し、実行中のワーカーが終了したらモニターと中継サービスを停止します。移行先は復元が終わるまで起動しません。
+2. 停止後に専用データディレクトリ（例：`/var/lib/muse-discord-demo/`）をバックアップし、移行先の専用データディレクトリに丸ごとコピーします。`state.json`（受信位置など）、`work.sqlite`（依頼、リース、送信記録）、`settings.sqlite`（Discord 側の設定値と Undo 履歴）を同じ時点のバックアップから復元します。SQLite の `-wal` ファイルなどが残っている場合も一緒に移します。
+3. 移行先のモニター専用ユーザーだけがデータを読み書きできることを確認し、初期配置の手順でサービスとタイマーを起動します。`config.discord.yaml` では既存の `settings.sqlite` を復元できません。
+
+### 従来モードから切り替える場合
+
 隔離モードでは、Discord側の設定値とUndo履歴を `settings.sqlite` の同じトランザクションで更新します。従来の設定値と履歴を引き継ぐには、**初回起動前に** `config.discord.yaml` を専用データディレクトリへコピーします。モニターは新規DBを作るときだけ読み込み、以後はDBを使います。管理者が編集する `config.yaml` の形式は変わりません。
 
 従来モードから切り替える際は、旧ワーカーの処理とoutboxの送信が完了したことを確認し、旧フック、巡回ジョブ、watchdog、モニターを停止してからバックアップを取ります。同じBotトークンで新旧モニターを同時に起動しません。未処理・処理中のJSONキューをSQLiteに自動取り込みする機能はありません。未処理の返信が残っている場合は切り替えを延期してください。旧インスタンスから状態を引き継ぐ際は、停止中の `state.json`、台帳、Discord側の設定などを新しい専用データディレクトリへコピーし、所有者をモニターに限定します。
+
+### サービス停止後の復旧
 
 サービス停止時は、新規割り当てと新規送信を止めます。Discordの応答を待てないまま終了しても、再起動後は投稿ごとの記録から再開します。結果不明のまま期限を過ぎた投稿は自動再送しません。所有者は次の読み取り専用クエリでチャンネルと依頼IDを確認できます。
 

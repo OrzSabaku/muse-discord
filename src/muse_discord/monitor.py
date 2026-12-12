@@ -1202,6 +1202,13 @@ def main():
         signal.signal(signal.SIGTERM, stop)
         signal.signal(signal.SIGINT, stop)
     state, inbox, status = _start_monitor()
+
+    def enrich_factory():
+        from muse_discord.muse_context import MuseContext
+
+        assert _INSTANCE
+        return MuseContext(_INSTANCE.config.parent, settings(), _DIRECTORY.scopes)
+
     endpoint = (
         serve(
             _INSTANCE.runtime / "worker.sock",
@@ -1209,6 +1216,7 @@ def main():
             worker_uid,
             _STOP.is_set,
             status["wake"].set,
+            enrich_factory=enrich_factory,
         )
         if _INSTANCE
         else nullcontext()

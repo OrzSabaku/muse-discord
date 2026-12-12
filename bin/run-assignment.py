@@ -35,11 +35,13 @@ def main(socket_path, command):
         if process.wait():
             return 1
     reply = json.loads(data)
-    if not isinstance(reply, dict) or set(reply) - {"target", "reminder"} != {"text"}:
+    if reply == {"error": "bridge_unavailable"}:
+        request = {"op": "bridge_unavailable"}
+    elif isinstance(reply, dict) and set(reply) - {"target", "reminder"} == {"text"}:
+        request = {"op": "submit", **reply}
+    else:
         return 1
-    exchange(
-        socket_path, {"op": "submit", "id": assignment["id"], "lease": assignment["lease"], **reply}
-    )
+    exchange(socket_path, {**request, "id": assignment["id"], "lease": assignment["lease"]})
     return 0
 
 
