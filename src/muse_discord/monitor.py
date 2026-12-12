@@ -141,6 +141,7 @@ from muse_discord.worker_context import WorkerContext
 
 _INSTANCE = Instance.configured()
 _WORK: WorkStore | None = None
+_ENRICH_FACTORY = None
 _STOP = threading.Event()
 BASE_DIR = str(_INSTANCE.state if _INSTANCE else project_root(__file__))
 STATE_FILE = os.path.join(BASE_DIR, "state.json")
@@ -1113,7 +1114,7 @@ def _initialize_services():
 def initialize(config_path=None, token_override=None):
     """Load this monitor's configuration and services once, after importing it."""
     global GUILD_ALLOWLIST
-    global TOKEN, TREAT_AS_HUMAN, _INITIALIZED, _WORK
+    global TOKEN, TREAT_AS_HUMAN, _INITIALIZED, _WORK, _ENRICH_FACTORY
     global _SETTINGS
     if _INITIALIZED:
         raise RuntimeError("monitor is already initialized")
@@ -1126,10 +1127,8 @@ def initialize(config_path=None, token_override=None):
         from muse_discord.muse_context import MuseContext
 
         directory = _INSTANCE.config.parent
-        _WORK = WorkStore(
-            _INSTANCE.state / "work.sqlite",
-            context_factory=lambda: MuseContext(directory, settings(), _DIRECTORY.scopes),
-        )
+        _WORK = WorkStore(_INSTANCE.state / "work.sqlite")
+        _ENRICH_FACTORY = lambda: MuseContext(directory, settings(), _DIRECTORY.scopes)
         from muse_discord.settings import database
         from muse_discord.settings.overlay import OVERLAY_NAME, _read_overlay_doc
 
@@ -1215,6 +1214,7 @@ def main():
             worker_uid,
             _STOP.is_set,
             status["wake"].set,
+            _ENRICH_FACTORY,
         )
         if _INSTANCE
         else nullcontext()

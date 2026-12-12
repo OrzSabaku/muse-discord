@@ -96,10 +96,9 @@ def _assignment(row, token, expires, enrich):
 
 
 class WorkStore:
-    def __init__(self, path, clock=time.time, *, context_factory=None):
+    def __init__(self, path, clock=time.time):
         self.path = Path(path)
         self.clock = clock
-        self.context_factory = context_factory
         # Includes SQLite journals: the enclosing directory is monitor-only.
         info = self.path.parent.stat()
         if info.st_uid != os.geteuid() or info.st_mode & 0o077:
@@ -166,9 +165,10 @@ class WorkStore:
                 ).rowcount
             return count
 
-    def claim(self, uid):
-        # Read operator files and live settings outside the SQLite write lock.
-        enrich = self.context_factory() if self.context_factory else None
+    def claim(self, uid, enrich=None):
+        # Context assembly (operator files, live settings) belongs to the
+        # caller; the store only merges the prepared fields. ``enrich`` is
+        # built before this call, outside the SQLite write lock.
         # Release the write lock between rejected jobs.
         while True:
             with self.transaction() as db:

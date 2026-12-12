@@ -29,11 +29,9 @@ class MuseBridge(unittest.TestCase):
             "privacy.memory": self.policy,
         }
         self.policy = "everything"
-        self.store = WorkStore(
-            self.root / "work.sqlite",
-            context_factory=lambda: MuseContext(
-                self.root, self.settings, DirectoryScopes({}, {}, {})
-            ),
+        self.store = WorkStore(self.root / "work.sqlite")
+        self.enrich = lambda: MuseContext(
+            self.root, self.settings, DirectoryScopes({}, {}, {})
         )
         (self.root / "voice.md").write_text("Muse")
         (self.root / "memory-public.md").write_text("public")
@@ -50,7 +48,7 @@ class MuseBridge(unittest.TestCase):
             "settings": {"memory": level},
         }
         self.store.edit(add=[job])
-        return self.store.claim(os.geteuid())
+        return self.store.claim(os.geteuid(), self.enrich())
 
     def test_both_snapshots_limit_memory(self):
         for i, (queued, live, expected) in enumerate(
