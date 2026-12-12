@@ -13,7 +13,17 @@ import tempfile
 from contextlib import suppress
 from pathlib import Path
 
-from muse_discord.work_packet import DEADLINE_SECONDS, MAX_PACKET, MAX_TURNS, encode
+from muse_discord.work_packet import (
+    DEADLINE_SECONDS,
+    MAX_PACKET,
+    MAX_TURNS,
+    encode,
+    valid_reply_text,
+)
+
+
+class InvalidReplyText(ValueError):
+    """The agent can correct the text before publishing this turn."""
 
 
 def _check_directory(path, forbidden):
@@ -39,16 +49,15 @@ def claim(turns):
 
 
 def respond(folder, data):
-    if len(data) > MAX_PACKET or not (folder / "claimed").is_file():
+    if len(data) > MAX_PACKET or not (folder / "opened").is_file():
         raise ValueError()
     reply = json.loads(data)
-    if not isinstance(reply, dict) or not (
-        (set(reply) == {"tool"} and isinstance(reply["tool"], dict))
-        or (
-            set(reply) - {"target", "reminder"} == {"text"}
-            and (reply["text"] is None or isinstance(reply["text"], str))
-        )
-    ):
+    if not isinstance(reply, dict):
+        raise ValueError()
+    if set(reply) - {"target", "reminder"} == {"text"}:
+        if not valid_reply_text(reply["text"]):
+            raise InvalidReplyText()
+    elif set(reply) != {"tool"} or not isinstance(reply["tool"], dict):
         raise ValueError()
     line = encode(reply) + b"\n"
     if len(line) > MAX_PACKET:
@@ -152,8 +161,8 @@ def main():
     parser.add_argument("runtime", type=Path)
     commands = parser.add_subparsers(dest="action", required=True)
     commands.add_parser("serve").add_argument("worker")
-    commands.add_parser("claim")
-    for action in ("show", "reply"):
+    commands.add_parser("claim").add_argument("--raw", action="store_true")
+    for action in ("show", "reply", "release"):
         commands.add_parser(action).add_argument("turn")
     args = parser.parse_args()
     turns = args.runtime / "turns"
@@ -165,17 +174,28 @@ def main():
         _check_directory(turns, 0o077)
         if args.action == "claim":
             if turn := claim(turns):
-                print(json.dumps({"turn": turn}))
+                print(turn if args.raw else json.dumps({"turn": turn}))
             return 0
         if not re.fullmatch(r"turn-[a-zA-Z0-9_-]+", args.turn):
             raise ValueError()
         folder = turns / args.turn
         _check_directory(folder, 0o077)
-        if args.action == "show":
-            sys.stdout.buffer.write((folder / "claimed").read_bytes() + b"\n")
+        if args.action == "release":
+            (folder / "claimed").rename(folder / "pending")
+        elif args.action == "show":
+            # Reading and releasing compete for the same file. Once opened,
+            # a turn can be read again but cannot be requeued.
+            with suppress(FileNotFoundError):
+                (folder / "claimed").rename(folder / "opened")
+            sys.stdout.buffer.write((folder / "opened").read_bytes() + b"\n")
         else:
             respond(folder, sys.stdin.buffer.read(MAX_PACKET + 1))
         return 0
+    except InvalidReplyText:
+        print(
+            "Invalid reply text: use nonblank text up to 32 KiB (UTF-8) or null.", file=sys.stderr
+        )
+        return 3
     except OSError, ValueError, RecursionError, KeyError:
         print("Relay unavailable, invalid response or expired turn.", file=sys.stderr)
         return 1

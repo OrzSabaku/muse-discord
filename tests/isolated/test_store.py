@@ -21,6 +21,15 @@ class Assignment(unittest.TestCase):
         self.q = {"message_id": "123", "channel_id": "456", "kind": "mention", "content": "hello"}
         self.store.edit(add=[self.q])
 
+    def test_reply_limit_counts_utf8_bytes(self):
+        lease = self.store.claim(10)["lease"]
+        text = "あ" * 10922 + "ab"
+        for invalid in (" \t\n", text + "x"):
+            with self.assertRaises(Refused):
+                self.store.submit(10, "123", lease, invalid)
+        self.store.submit(10, "123", lease, text)
+        self.assertEqual(self.store.pending()[0]["result"], text)
+
     def test_concurrent_claim_expiration_and_reissue(self):
         with ThreadPoolExecutor(2) as pool:
             leases = list(pool.map(self.store.claim, [10, 10]))

@@ -27,7 +27,7 @@ class Relay(unittest.IsolatedAsyncioTestCase):
         )
         await self.enterAsyncContext(server)
 
-    async def command(self, *args, data=None):
+    async def command(self, *args, data=None, runtime=None, status=0):
         cmd = (
             [sys.executable, ROOT / "bin/muse-relay.py", self.runtime, *args]
             if args
@@ -40,15 +40,15 @@ class Relay(unittest.IsolatedAsyncioTestCase):
                 MUSE_DISCORD_DIR=str(ROOT),
                 MUSE_RELAY_DIR=str(self.runtime),
                 MUSE_RELAY_PYTHON=sys.executable,
-                HATCH_HOOK_RUNTIME=str(ROOT / "tests/_lib/hook_runtime.sh"),
+                HATCH_HOOK_RUNTIME=str(runtime or ROOT / "tests/_lib/hook_runtime.sh"),
             ),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
         out, err = await process.communicate(data)
-        self.assertEqual(process.returncode, 0, err)
-        return out
+        self.assertEqual(process.returncode, status, err)
+        return err if status else out
 
     async def wake(self):
         async with asyncio.timeout(5):
@@ -117,12 +117,54 @@ class Relay(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await reader.read(), b"")
             self.assertFalse(list(self.turns.iterdir()))
 
+    async def test_failed_wake_retries_only_before_dispatch(self):
+        reader, writer = await asyncio.open_unix_connection(self.path)
+        self.addCleanup(writer.close)
+        writer.write(b'{"context":{"memory_instruction":"no memory"}}\n')
+        async with asyncio.timeout(5):
+            while not list(self.turns.glob("turn-*/pending")):
+                await asyncio.sleep(0.01)
+        folder = next(self.turns.iterdir())
+        runtime = self.runtime / "failed.sh"
+        runtime.write_text("wake() { exit 1; }\n")
+        self.assertIn(b"requeued", await self.command(runtime=runtime, status=1))
+        turn, _ = await self.wake()
+        self.assertEqual(turn, folder.name)
+        await self.command("release", turn, status=1)
+        self.assertTrue((await self.command()).startswith(b"SILENT:"))
+        await self.command("reply", turn, data=b'{"text":null}')
+        self.assertEqual(json.loads(await asyncio.wait_for(reader.readline(), 5)), {"text": None})
+
+    async def test_uncertain_wake_is_not_replayed(self):
+        folder = self.turns / "turn-123"
+        folder.mkdir(mode=0o700)
+        (folder / "pending").write_bytes(b"{}")
+        runtime = self.runtime / "uncertain.sh"
+        runtime.write_text("wake() { echo partial; return 1; }\n")
+        self.assertIn(b"outcome unknown", await self.command(runtime=runtime, status=1))
+        self.assertTrue((await self.command()).startswith(b"SILENT:"))
+
+    async def test_invalid_text_can_be_corrected_before_publication(self):
+        reader, writer = await asyncio.open_unix_connection(self.path)
+        self.addCleanup(writer.close)
+        writer.write(b'{"context":{"memory_instruction":"no memory"}}\n')
+        turn, _ = await self.wake()
+        text = "あ" * 10922 + "ab"
+        for invalid in (" \t\n", text + "x"):
+            data = json.dumps({"text": invalid}, ensure_ascii=False).encode()
+            await self.command("reply", turn, data=data, status=3)
+            self.assertFalse((self.turns / turn / "response").exists())
+        data = json.dumps({"text": text}, ensure_ascii=False).encode()
+        await self.command("reply", turn, data=data)
+        self.assertEqual(json.loads(await asyncio.wait_for(reader.readline(), 5)), {"text": text})
+
     async def test_concurrent_polls_and_duplicate_answer(self):
         folder = self.turns / "turn-123"
         folder.mkdir(mode=0o700)
         (folder / "pending").write_bytes(b"{}")
         outputs = await asyncio.gather(self.command(), self.command())
         self.assertEqual(sum(out.startswith(b"WAKE:") for out in outputs), 1)
+        await self.command("show", folder.name)
         respond(folder, b'{"text":"first"}')
         with self.assertRaises(FileExistsError):
             respond(folder, b'{"text":"second"}')

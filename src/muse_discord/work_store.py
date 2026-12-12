@@ -10,11 +10,10 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Literal
 
-from muse_discord.work_packet import MAX_PACKET, assignment_response, encode
+from muse_discord.work_packet import MAX_PACKET, assignment_response, encode, valid_reply_text
 
 LEASE_SECONDS = 600
 BRIDGE_RETRY_SECONDS = 30
-MAX_REPLY_BYTES = 32 * 1024
 MAX_TOOL_READS = 8
 TOKEN_BYTES = 32
 ACTIVE = "('ready','leased','submitted')"
@@ -249,9 +248,7 @@ class WorkStore:
         if set(options) - {"target", "reminder"}:
             raise Refused()
         target = options.get("target")
-        if text is not None and (
-            not isinstance(text, str) or not text.strip() or len(text.encode()) > MAX_REPLY_BYTES
-        ):
+        if not valid_reply_text(text):
             raise Refused()
         with self.transaction() as db:
             q = self._leased(db, uid, mid, lease)

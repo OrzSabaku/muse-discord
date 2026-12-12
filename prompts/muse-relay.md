@@ -31,7 +31,10 @@ turn identifier, not a filename from conversation history.
    MUSE_REPLY
    ```
 
-   - Final answer: `{"text":"..."}`. To stay silent: `{"text":null}`.
+   - Final answer: `{"text":"..."}`. Use nonblank text of at most 32 KiB
+     in UTF-8. To stay silent: `{"text":null}`. If `reply` exits with code 3
+     (invalid text), nothing was published. Correct the text and resubmit
+     on the same turn without repeating any tools.
    - Only for `owner_command: true`, a tool request can look like
      `{"tool":{"command":"get-messages","args":["456","5"]}}`. Use a channel
      authorized for this request. For eligible calendar reads, wrap the
