@@ -11,17 +11,17 @@
 1. `muse-ipc-demo` グループと、ログイン不可の専用ユーザー `muse-mon-demo`、`muse-work-demo` を用意します。他のインスタンスとユーザーを共有せず、ワーカーにsudoや他のサービスの資格情報を与えません。両サービスの実行グループはユニットで `muse-ipc-demo` に指定します。
 2. コードと3.15系Pythonの仮想環境を `/opt/muse-discord` に配置し、`uv sync --locked --no-dev` で依存を導入します。Python本体と仮想環境は `ProtectHome=yes` のサービスから実行できる場所に置き、コード、親ディレクトリ、仮想環境は管理者だけが書き換えられるようにします。
 3. `/etc/muse-discord/demo/config.yaml` に設定を置き、`token_from` はモニターだけが読めるトークンファイルを指定します。このディレクトリにワーカーの読み書き権限を付けません。Discord側の設定変更とその他の運用データは `/var/lib/muse-discord-demo/` に保存されます。
-4. `/etc/muse-workers/demo/adapter` に、Muse セッションへ依頼を渡す実行ファイルを置きます。以下は試作の [Muse ブリッジ](../bin/muse-bridge.py) を使う例です。現行の Muse には Unix ソケットで依頼を待ち受ける機能がないため、管理者が別途中継サーバーを用意する必要があります。
+4. `/etc/muse-workers/demo/adapter` に、Muse セッションへ依頼を渡す実行ファイルを置きます。以下は [Muse ブリッジ](../bin/muse-bridge.py) と[ファイル中継サーバー](../bin/muse-relay.py) を使う例です。
 
    ```sh
    #!/bin/sh
-   exec /opt/muse-discord/.venv/bin/python /opt/muse-discord/bin/muse-bridge.py /run/muse-demo/session.sock
+   exec /opt/muse-discord/.venv/bin/python /opt/muse-discord/bin/muse-bridge.py /run/muse-relay-demo/session.sock
    ```
 
 5. 起動前に、次の点を確認します。
 
    - `muse-work-demo` が `adapter` を読み取って実行でき、パス上の各ディレクトリに実行権限を持つことを確認します。例えば `adapter` は `root:muse-ipc-demo`、`0750` にします。
-   - 中継サーバーが `/run/muse-demo/session.sock` を作成するたびに、グループを `muse-ipc-demo`、権限を `0660` に設定します。ワーカーには親ディレクトリの実行権限も必要です。
+   - [中継サーバーと起動フックを登録](#中継サーバーと起動フック)します。既存の中継サーバーから切り替える場合は、アダプターのソケットパスも上の例に合わせます。
    - Discord への接続にプロキシが必要な環境では、`muse-monitor@demo.service` のドロップインに `HTTPS_PROXY` などの環境変数を設定します。
 
 6. 既存の Bot を別の VM に再配置する場合は、**起動前に**[切り替えと復旧](#切り替えと復旧)の手順で状態と台帳を復元してください。空の状態で起動すると、直近のメンションを再びキューに追加し、返信が重複することがあります。
@@ -29,6 +29,8 @@
 
    ```sh
    systemctl daemon-reload
+   systemctl enable --now muse-relay@demo.service
+   systemctl status muse-relay@demo.service
    systemctl enable --now muse-monitor@demo.service muse-worker@demo.timer
    systemctl status muse-monitor@demo.service muse-worker@demo.timer
    journalctl -u muse-monitor@demo.service
@@ -38,6 +40,29 @@
 
 リースは依頼を確保してから10分間です。ワーカーサービスの実行上限は9分で、起動時に9分10秒以上残っている場合だけアダプターを実行します。資格情報の受け渡しなどで起動が遅れた場合は実行せず、期限切れ後に再配布します。結果提出前にワーカーが停止した場合も再配布するため、モデルの実行回数が必ず1回になるわけではありません。
 
+## 中継サーバーと起動フック
+
+1. [muse-relay@.service](../systemd/muse-relay@.service) の `User=muse` は、Muse のフックとエージェントを実行する OS ユーザーです。ユーザー名が違う場合は、`/etc/systemd/system/muse-relay@demo.service.d/user.conf` に次のように指定します。`muse-user` は実際の名前に置き換えてください。モニター、ワーカーとは別のユーザーを使います。
+
+   ```ini
+   [Service]
+   User=muse-user
+   ```
+
+2. Muse のフック機構に、以下のスクリプトを **5秒間隔** で登録します。`HATCH_HOOK_RUNTIME` は Muse の実行環境が設定します。起動先はターンごとに新しい専用の会話とし、`/opt/muse-discord/prompts/muse-relay.md` を読んで wake の `turn` だけを処理するよう指示します。`demo` 以外では、指示文中のパスもインスタンスに合わせてください。
+
+   ```sh
+   #!/bin/sh
+   export MUSE_RELAY_DIR=/run/muse-relay-demo
+   exec /opt/muse-discord/hooks/muse-relay.sh
+   ```
+
+3. 中継サービスを起動すると、`/run/muse-relay-demo/session.sock`（グループ `muse-ipc-demo`、`0660`）と `turns/`（`0700`）が作られます。フックとエージェントの両方から同じ `turns/` が見えることを確認します。ワーカーが使うのはソケットだけです。
+
+フックは未処理のターンを1件確保し、`{"turn":"turn-..."}` だけを通知します。`show` は元の `context` と実行済みの `tool_exchanges` を返します。ツールの結果が届くたびに新しいターンを作るので、前の会話を引き継がなくても `memory_instruction` と結果を参照できます。`reply` は標準入力から応答を1件だけ受け付けます。処理済みのターンや期限切れのターンには提出できません。
+
+フックが起動しない場合は、`journalctl -u muse-relay@demo.service`、フックの登録間隔、実行ユーザー、`MUSE_RELAY_DIR` を確認します。手動で `claim` を実行するとフックより先にターンを確保してしまいます。通信をオフラインで確認するには、開発環境で `uv run pytest -q tests/isolated/test_muse_relay.py` を実行してください。
+
 ## Muse セッションとの通信
 
 ブリッジは文脈を送る前に、1秒間隔で最大3回接続を試みます。すべて失敗すると `{"error":"bridge_unavailable"}` を起動側に返します。モニターはワーカーの UID とリースを照合してから古いリースを無効にし、30秒後から依頼を再配布します。ログに `Muse bridge unavailable` が繰り返し出る場合は、中継サーバーの稼働状況とソケットの権限を確認してください。
@@ -46,7 +71,7 @@
 
 中継サーバーは `SOCK_STREAM` で待ち受け、接続元の UID が同じインスタンスのワーカーと一致することを確認します。モニターも同じグループに属するため、ソケットの権限だけでは両者を区別できません。
 
-[検証した構成](https://github.com/OrzSabaku/muse-discord/pull/28#issuecomment-7654513231)では、中継サーバーが依頼をファイルに書き、Muse のフックが5秒ごとに未応答のファイルを探してエージェントを起動しました。中継用ディレクトリは `0700` とし、依頼ごとに異なる識別子と往復ごとの連番でファイルを区別します。応答後やタイムアウト時には文脈と応答のファイルを削除してください。
+[検証時の構成](https://github.com/OrzSabaku/muse-discord/pull/28#issuecomment-7654513231)をもとに、同梱の中継サーバーでは往復ごとに新しい識別子を発行します。応答後、切断時、タイムアウト時には、そのターンの文脈と応答のファイルを削除します。
 
 ブリッジは標準入力から文脈を読み、依頼ごとに接続します。応答は UTF-8 の JSON を1行に収め、末尾に改行を1つだけ付けてください。ツール要求の直後に空行を送ると、ブリッジはツールの結果を返した後、その空行を次の応答として読み、`{"text":null}` で返信を辞退します。
 

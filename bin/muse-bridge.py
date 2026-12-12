@@ -10,12 +10,10 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from muse_discord.work_packet import MAX_PACKET, encode
+from muse_discord.work_packet import DEADLINE_SECONDS, MAX_PACKET, MAX_TURNS, encode
 from muse_discord.work_socket import exchange
 from muse_discord.work_store import ToolError
 
-MAX_TURNS = 4
-DEADLINE_SECONDS = 510
 CONNECT_ATTEMPTS = 3
 
 
