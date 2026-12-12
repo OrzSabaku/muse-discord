@@ -95,7 +95,16 @@ class MuseBridge(unittest.TestCase):
                     self.assertEqual(json.load(worker.stdout), {"text": None})
 
     def test_adapter_round_trip(self):
-        assignment = self.claim("123", "nothing", owner_command=True)
+        self.check_tool_exchange(extra_line=False, expected="hello Muse")
+
+    def test_blank_line_after_tool_request_declines_reply(self):
+        self.check_tool_exchange(extra_line=True, expected=None)
+
+    def check_tool_exchange(self, *, extra_line, expected):
+        marker = "full-memory-only-72ac"
+        (self.root / "memory-full.md").write_text(marker)
+        self.policy = "public-only"
+        assignment = self.claim("123", "everything", owner_command=True)
         (self.root / "assignment").write_text(json.dumps(assignment))
         ipc = str(self.root / "worker.sock")
         path = str(self.root / "muse.sock")
@@ -126,17 +135,20 @@ class MuseBridge(unittest.TestCase):
                 conn, _ = listener.accept()
                 conn.settimeout(8)
                 with conn, conn.makefile("rb") as reader:
-                    self.assertEqual(
-                        json.loads(reader.readline()), {"context": assignment["context"]}
-                    )
+                    packet = json.loads(reader.readline())
+                    self.assertEqual(packet, {"context": assignment["context"]})
+                    self.assertEqual(packet["context"]["memory"], "public")
+                    self.assertNotIn(marker, json.dumps(packet))
                     call = {"command": "get-messages", "args": ["456", "5"]}
-                    conn.sendall(json.dumps({"tool": call}).encode() + b"\n")
+                    ending = b"\n\n" if extra_line else b"\n"
+                    conn.sendall(json.dumps({"tool": call}).encode() + ending)
                     self.assertEqual(json.loads(reader.readline()), {"tool_result": result})
-                    conn.sendall(b'{"text":"hello Muse"}\n')
+                    if not extra_line:
+                        conn.sendall(b'{"text":"hello Muse"}\n')
                 self.assertEqual(worker.wait(timeout=8), 0)
             helper.assert_called_once()
             self.assertEqual(helper.call_args.args[1]["call"], call)
-            self.assertEqual(self.store.pending()[0]["result"], "hello Muse")
+            self.assertEqual(self.store.pending()[0]["result"], expected)
 
 
 if __name__ == "__main__":
