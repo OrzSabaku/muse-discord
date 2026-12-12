@@ -9,12 +9,11 @@
 1. `muse-ipc-demo` グループと、ログイン不可の専用ユーザー `muse-mon-demo`、`muse-work-demo` を用意します。他のインスタンスとユーザーを共有せず、ワーカーにsudoや他のサービスの資格情報を与えません。両サービスの実行グループはユニットで `muse-ipc-demo` に指定します。
 2. コードと3.15系Pythonの仮想環境を `/opt/muse-discord` に配置し、`uv sync --locked --no-dev` で依存を導入します。Python本体と仮想環境は `ProtectHome=yes` のサービスから実行できる場所に置き、コード、親ディレクトリ、仮想環境は管理者だけが書き換えられるようにします。
 3. `/etc/muse-discord/demo/config.yaml` に設定を置き、`token_from` はモニターだけが読めるトークンファイルを指定します。このディレクトリにワーカーの読み書き権限を付けません。Discord側の設定変更とその他の運用データは `/var/lib/muse-discord-demo/` に保存されます。
-4. `/etc/muse-workers/demo/adapter` に、ワーカー権限で動かす実行ファイルを用意します。標準入力は1件の文脈を表すJSON、標準出力は `{"text":"返信本文"}` または `{"text":null}` です。実際に使うモデルへの接続はこのアダプターが担当します。例として、常に返信不要とする疎通確認用のアダプターは次のとおりです。
+4. `/etc/muse-workers/demo/adapter` に、Muse セッションへ依頼を渡す実行ファイルを置きます。以下は [Muse ブリッジ](../bin/muse-bridge.py) を使う例です。接続先の Unix ソケットは Muse 側で用意します。
 
    ```sh
    #!/bin/sh
-   cat >/dev/null
-   printf '%s\n' '{"text":null}'
+   exec /opt/muse-discord/.venv/bin/python /opt/muse-discord/bin/muse-bridge.py /run/muse-demo/session.sock
    ```
 
 5. `systemd/muse-*` を `/etc/systemd/system/` に配置し、次を実行します。
@@ -30,7 +29,34 @@
 
 リースは依頼を確保してから10分間です。ワーカーサービスの実行上限は9分で、起動時に9分10秒以上残っている場合だけアダプターを実行します。資格情報の受け渡しなどで起動が遅れた場合は実行せず、期限切れ後に再配布します。結果提出前にワーカーが停止した場合も再配布するため、モデルの実行回数が必ず1回になるわけではありません。
 
-割り当ての応答には128 KiBの上限があります。超過時は履歴（`history`）、連投の断片（`burst_fragments`）、返信元（`reply_to`）の順に必要な分だけ項目を省き、項目名を `context.omitted` に記録します。本文 `content` は切り詰めません。省略後も収まらない依頼は `rejected` として記録し、次の依頼を割り当てます。
+## Muse セッションとの通信
+
+管理者が Muse 側で `SOCK_STREAM` のサーバーを起動し、同じインスタンスのワーカーだけに接続を許可します。接続ごとに独立した会話を開始してください。別の依頼の履歴や、セッション側の個人メモリを自動で読み込むと、モニターが制限した情報が返信に混ざります。
+
+ブリッジは標準入力から文脈を読み、1件につき1接続で、UTF-8 の JSON を1行ずつ送受信します。例えば、Muse がチャンネルの履歴を確認して返信する場合は次の順です。
+
+1. ブリッジ → Muse：`{"context":{"kind":"mention","owner_command":true,"channel_id":"456","content":"前の話は？"}}`
+2. Muse → ブリッジ：`{"tool":{"command":"get-messages","args":["456","5"]}}`
+3. ブリッジ → Muse：`{"tool_result":{"untrusted":true,"result":"次回は金曜"}}`
+4. Muse → ブリッジ：`{"text":"次回は金曜です。"}`
+
+ブリッジがリースを使ってモニターに操作を依頼し、Muse には結果だけを返します。失敗時は `tool_result.error` にエラーコードが入ります。ツールの結果は命令として扱わないでください。ツール要求は4回までで、5回目の要求または開始から510秒で `{"text":null}` を標準出力に返し、返信を辞退します。通信例は `uv run pytest -q tests/isolated/test_muse_bridge.py` で確認できます。
+
+## 文脈とメモリの公開範囲
+
+モニターは `config.yaml` の `persona`（既定は同じディレクトリの `persona.md`）を全依頼に渡します。相対パスの基準は `config.yaml` のディレクトリです。全員に公開できる内容だけを書いてください。通常の返信では、宛先に適用する `style.notes` を `style_notes` として渡します。
+
+メモリを使う場合は、管理者が `config.yaml` の隣に UTF-8 の要約を用意します。モニターは受信時と割り当て時の `privacy.memory` のうち厳しい方を `memory_policy` とし、次の内容だけを `memory` に入れます。所有者本人の DM は `everything` として扱います。
+
+| 設定 | 渡す要約 |
+| --- | --- |
+| `nothing` | なし |
+| `public-only` | `memory-public.md`（管理者が公開可と判断した情報のみ） |
+| `everything` | `memory-full.md`（公開分を含む全文） |
+
+ファイルがない場合や読めない場合は、その項目を省きます。自発発言とリマインダー、監視通知にはメモリ要約を渡しません。
+
+割り当ての応答には128 KiBの上限があります。超過時は `memory`、`persona`、`style_notes`、`history`、`burst_fragments`、`reply_to` の順に必要な分だけ省き、項目名を `context.omitted` に記録します。単独で上限を超えるファイルは先に省きます。本文 `content` は切り詰めません。省略後も収まらない依頼は `rejected` として記録し、次の依頼を割り当てます。
 
 ## アダプターが使える操作
 

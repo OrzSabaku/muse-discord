@@ -17,6 +17,7 @@ MAX_REPLY_BYTES = 32 * 1024
 MAX_TOOL_READS = 8
 TOKEN_BYTES = 32
 ACTIVE = "('ready','leased','submitted')"
+OPTIONAL_CONTEXT = ("memory", "persona", "style_notes", "history", "burst_fragments", "reply_to")
 
 
 class Refused(ValueError):
@@ -51,7 +52,7 @@ class Stopping(Exception):
     pass
 
 
-def _assignment(row, token, expires):
+def _assignment(row, token, expires, enrich):
     q = json.loads(row["payload"])
     # Only message context. Never export owner/command grants or local file paths.
     context = {
@@ -77,7 +78,15 @@ def _assignment(row, token, expires):
         context["can_remind"] = (q.get("watches") or {}).get("can_set") is True
         context["channel_id"] = q["channel_id"]
         context["external_apps"] = q.get("external_apps", {"eligible": False})
-    for optional in ("history", "burst_fragments", "reply_to", None):
+    if enrich:
+        for key, value in enrich(q).items():
+            if value is None:
+                context.setdefault("omitted", []).append(key)
+            else:
+                context[key] = value
+    for optional in (*OPTIONAL_CONTEXT, None):
+        if optional and optional not in context:
+            continue
         if len(encode(assignment_response(assignment))) <= MAX_PACKET:
             return assignment
         if optional in context:
@@ -87,9 +96,10 @@ def _assignment(row, token, expires):
 
 
 class WorkStore:
-    def __init__(self, path, clock=time.time):
+    def __init__(self, path, clock=time.time, *, context_factory=None):
         self.path = Path(path)
         self.clock = clock
+        self.context_factory = context_factory
         # Includes SQLite journals: the enclosing directory is monitor-only.
         info = self.path.parent.stat()
         if info.st_uid != os.geteuid() or info.st_mode & 0o077:
@@ -157,6 +167,8 @@ class WorkStore:
             return count
 
     def claim(self, uid):
+        # Read operator files and live settings outside the SQLite write lock.
+        enrich = self.context_factory() if self.context_factory else None
         # Release the write lock between rejected jobs.
         while True:
             with self.transaction() as db:
@@ -172,7 +184,7 @@ class WorkStore:
                     return None
                 token = secrets.token_hex(TOKEN_BYTES)
                 expires = now + LEASE_SECONDS
-                assignment = _assignment(row, token, expires)
+                assignment = _assignment(row, token, expires, enrich)
                 if assignment is not None:
                     db.execute(
                         "UPDATE jobs SET status='leased',uid=?,digest=?,expires=? WHERE id=?",

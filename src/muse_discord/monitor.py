@@ -1123,7 +1123,13 @@ def initialize(config_path=None, token_override=None):
         if config_path and os.path.abspath(config_path) != str(_INSTANCE.config):
             raise ValueError("select the isolated configuration with MUSE_DISCORD_CONFIG")
         _INSTANCE.state.mkdir(mode=0o700, parents=True, exist_ok=True)
-        _WORK = WorkStore(_INSTANCE.state / "work.sqlite")
+        from muse_discord.muse_context import MuseContext
+
+        directory = _INSTANCE.config.parent
+        _WORK = WorkStore(
+            _INSTANCE.state / "work.sqlite",
+            context_factory=lambda: MuseContext(directory, settings(), _DIRECTORY.scopes),
+        )
         from muse_discord.settings import database
         from muse_discord.settings.overlay import OVERLAY_NAME, _read_overlay_doc
 
