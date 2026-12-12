@@ -24,7 +24,8 @@
    - 中継サーバーが `/run/muse-demo/session.sock` を作成するたびに、グループを `muse-ipc-demo`、権限を `0660` に設定します。ワーカーには親ディレクトリの実行権限も必要です。
    - Discord への接続にプロキシが必要な環境では、`muse-monitor@demo.service` のドロップインに `HTTPS_PROXY` などの環境変数を設定します。
 
-6. `systemd/muse-*` を `/etc/systemd/system/` に配置し、次を実行します。
+6. 既存の Bot を別の VM に再配置する場合は、**起動前に**[切り替えと復旧](#切り替えと復旧)の手順で状態と台帳を復元してください。空の状態で起動すると、直近のメンションを再びキューに追加し、返信が重複することがあります。
+7. `systemd/muse-*` を `/etc/systemd/system/` に配置し、次を実行します。
 
    ```sh
    systemctl daemon-reload
