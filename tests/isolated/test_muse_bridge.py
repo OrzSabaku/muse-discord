@@ -8,12 +8,14 @@ import sys
 import tempfile
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from threading import Thread
+from threading import Event, Thread
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 from muse_discord.directory.scopes import DirectoryScopes
+from muse_discord.directory.state import DirectoryState
 from muse_discord.muse_context import MuseContext
 from muse_discord.work_packet import MAX_PACKET
 from muse_discord.work_socket import WorkServer, _handler
@@ -71,6 +73,46 @@ class MuseBridge(unittest.TestCase):
                 self.assertIn("Do not use", context["memory_instruction"])
             elif expected == "private":
                 self.assertIn("may use", context["memory_instruction"])
+
+    def test_thread_scope_waits_for_directory_refresh(self):
+        cleared, resume, reading = Event(), Event(), Event()
+
+        class PausedChannels(dict):
+            def clear(self):
+                super().clear()
+                cleared.set()
+                if not resume.wait(5):
+                    raise TimeoutError()
+
+        channels = {"456": {"thread": True, "parent_id": "123"}}
+        directory = DirectoryState(channels=PausedChannels(channels))
+        enrich = MuseContext(self.root, self.settings, directory.scopes)
+        self.settings.resolve.side_effect = lambda scope: {
+            "style.notes": scope.channel_id,
+            "privacy.memory": "nothing" if scope.channel_id == "123" else "everything",
+        }
+
+        def resolve():
+            reading.set()
+            return enrich(
+                {"kind": "mention", "channel_id": "456", "settings": {"memory": "everything"}}
+            )
+
+        with ThreadPoolExecutor(2) as pool:
+            refresh = pool.submit(directory.adopt, channels, {})
+            try:
+                self.assertTrue(cleared.wait(2))
+                pending = pool.submit(resolve)
+                self.assertTrue(reading.wait(2))
+                with self.assertRaises(TimeoutError):
+                    pending.result(timeout=0.1)
+            finally:
+                resume.set()
+            refresh.result()
+            context = pending.result()
+        self.assertEqual(context["style_notes"], "123")
+        self.assertEqual(context["memory_policy"], "nothing")
+        self.assertNotIn("memory", context)
 
     def test_public_summary_updates_and_never_falls_back_to_full_memory(self):
         public = self.root / "memory-public.md"

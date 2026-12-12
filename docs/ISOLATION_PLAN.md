@@ -43,7 +43,7 @@ A への移行後も、`public-only` では同じ公開要約を使う。公開�
 
 [同梱版の実機検証](https://github.com/OrzSabaku/muse-discord/pull/28#issuecomment-7656638206)では、`get-messages` を使った最初の返信が20.2秒で届いた。続く本人 DM 3件にも順次返信し、処理後の `turns/` は空だった。
 
-VM の再配置直後には、状態を引き継がずに起動したため、直近の DM とメンションに重複返信した。再配置時も[切り替えと復旧](ISOLATED_MONITOR.md#切り替えと復旧)の手順を使う。
+VM の再配置直後には、状態を引き継がずに起動したため、直近の DM とメンションに重複返信した。再配置時は[切り替えと復旧](ISOLATED_MONITOR.md#切り替えと復旧)の手順で `state.json`、`work.sqlite`、`settings.sqlite` を復元してから起動する。
 
 [方式 B の実機検証](https://github.com/OrzSabaku/muse-discord/pull/28#issuecomment-7657177035)では、本番 Discord を使わず、同梱の中継サーバーとフックを通じて Muse に架空の公開情報と非公開情報を尋ねた。オフラインテストで各ターンに `memory_instruction` が含まれることを確認し、実機では次の6条件すべてで指示どおりの応答を確認した。
 
