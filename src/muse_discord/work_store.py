@@ -13,6 +13,7 @@ from typing import Literal
 from muse_discord.work_packet import MAX_PACKET, assignment_response, encode
 
 LEASE_SECONDS = 600
+BRIDGE_RETRY_SECONDS = 30
 MAX_REPLY_BYTES = 32 * 1024
 MAX_TOOL_READS = 8
 TOKEN_BYTES = 32
@@ -176,9 +177,9 @@ class WorkStore:
                 row = db.execute(
                     """SELECT id,payload FROM jobs
                     WHERE kind IN ('mention','dm','reminder','watch-met','proactive')
-                    AND (status='ready' OR (status='leased' AND expires<=?))
+                    AND ((status='ready' AND due<=?) OR (status='leased' AND expires<=?))
                     ORDER BY rowid LIMIT 1""",
-                    (now,),
+                    (now, now),
                 ).fetchone()
                 if row is None:
                     return None
@@ -187,7 +188,8 @@ class WorkStore:
                 assignment = _assignment(row, token, expires, enrich)
                 if assignment is not None:
                     db.execute(
-                        "UPDATE jobs SET status='leased',uid=?,digest=?,expires=? WHERE id=?",
+                        "UPDATE jobs SET status='leased',uid=?,digest=?,expires=?,"
+                        "due=0,reason=NULL WHERE id=?",
                         (uid, hashlib.sha256(token.encode()).digest(), expires, row["id"]),
                     )
                     return assignment
@@ -208,6 +210,16 @@ class WorkStore:
     def leased_item(self, uid, mid, lease):
         with self.transaction(write=False) as db:
             return self._leased(db, uid, mid, lease)
+
+    def bridge_unavailable(self, uid, mid, lease):
+        with self.transaction() as db:
+            self._leased(db, uid, mid, lease)
+            db.execute(
+                "UPDATE jobs SET status='ready',uid=NULL,digest=NULL,expires=NULL,"
+                "reason='bridge unavailable',due=? WHERE id=?",
+                (self.clock() + BRIDGE_RETRY_SECONDS, mid),
+            )
+        print(f"Muse bridge unavailable; retry in {BRIDGE_RETRY_SECONDS}s: item={mid}", flush=True)
 
     def reserve_tool(self, uid, mid, lease, family, use: Literal["read", "write", "check_write"]):
         # Calendar results belong only in the source DM. Never mix them with

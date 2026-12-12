@@ -97,6 +97,13 @@ def _tool(store, slots, uid, req):
         return result
 
 
+def _tool_response(output):
+    packet = {"ok": True, "output": output}
+    if len(encode(packet)) > MAX_PACKET:
+        raise ToolError("result_unavailable")
+    return packet
+
+
 def _handler(store, worker_uid, stopping, wake, enrich_factory=None):
     slots = ToolSlots()
 
@@ -117,6 +124,9 @@ def _handler(store, worker_uid, stopping, wake, enrich_factory=None):
                     send(conn, assignment_response(store.claim(worker_uid, enrich)))
                 elif uid != worker_uid:
                     raise Refused()
+                elif req.get("op") == "bridge_unavailable" and set(req) == {"op", "id", "lease"}:
+                    store.bridge_unavailable(uid, req["id"], req["lease"])
+                    send(conn, {"ok": True})
                 elif req.get("op") == "submit" and set(req) - {"target", "reminder"} == {
                     "op",
                     "id",
@@ -133,11 +143,7 @@ def _handler(store, worker_uid, stopping, wake, enrich_factory=None):
                     wake()
                     send(conn, {"ok": True})
                 elif req.get("op") == "tool" and set(req) == {"op", "id", "lease", "call"}:
-                    output = _tool(store, slots, uid, req)
-                    packet = {"ok": True, "output": output}
-                    if len(encode(packet)) > MAX_PACKET:
-                        raise ToolError("result_unavailable")
-                    send(conn, packet)
+                    send(conn, _tool_response(_tool(store, slots, uid, req)))
                 else:
                     raise Refused()
             except ToolError as exc:
@@ -151,14 +157,15 @@ def _handler(store, worker_uid, stopping, wake, enrich_factory=None):
 
 
 @contextmanager
-def serve(path, store, worker_uid, stopping, wake, enrich_factory=None):
+def serve(path, store, worker_uid, stopping, wake, *, enrich_factory=None):  # noqa: PLR0913
     info = path.parent.stat()
     if info.st_uid != os.geteuid() or info.st_mode & 0o022 or worker_uid in (os.geteuid(), 0):
         raise PermissionError("invalid worker UID or runtime directory permissions")
     # Caller already holds the single-instance monitor lock.
     if path.is_socket():
         path.unlink()
-    with WorkServer(str(path), _handler(store, worker_uid, stopping, wake, enrich_factory)) as server:
+    handler = _handler(store, worker_uid, stopping, wake, enrich_factory)
+    with WorkServer(str(path), handler) as server:
         try:
             os.chmod(path, stat.S_IRUSR | stat.S_IWUSR | stat.S_IRGRP | stat.S_IWGRP)
             thread = threading.Thread(target=server.serve_forever, daemon=True)

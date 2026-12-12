@@ -42,6 +42,21 @@ class Assignment(unittest.TestCase):
         self.store.finish("123", "done")
         self.assertEqual(self.store.edit(add=[self.q]), 0)
 
+    def test_bridge_failure_requires_current_lease_and_preserves_write_budget(self):
+        old = self.store.claim(10)
+        self.store.reserve_tool(10, "123", old["lease"], "discord", "write")
+        with self.assertRaises(Refused):
+            self.store.bridge_unavailable(11, "123", old["lease"])
+        self.now = old["expires"]
+        current = self.store.claim(10)
+        with self.assertRaises(Refused):
+            self.store.bridge_unavailable(10, "123", old["lease"])
+        self.store.bridge_unavailable(10, "123", current["lease"])
+        self.now += LEASE_SECONDS
+        retry = self.store.claim(10)
+        with self.assertRaisesRegex(Refused, "write_spent"):
+            self.store.reserve_tool(10, "123", retry["lease"], "discord", "write")
+
     def test_oversize_context_is_reduced_before_leasing(self):
         self.store.finish("123", "done")
         self.store.edit(

@@ -141,7 +141,6 @@ from muse_discord.worker_context import WorkerContext
 
 _INSTANCE = Instance.configured()
 _WORK: WorkStore | None = None
-_ENRICH_FACTORY = None
 _STOP = threading.Event()
 BASE_DIR = str(_INSTANCE.state if _INSTANCE else project_root(__file__))
 STATE_FILE = os.path.join(BASE_DIR, "state.json")
@@ -1114,7 +1113,7 @@ def _initialize_services():
 def initialize(config_path=None, token_override=None):
     """Load this monitor's configuration and services once, after importing it."""
     global GUILD_ALLOWLIST
-    global TOKEN, TREAT_AS_HUMAN, _INITIALIZED, _WORK, _ENRICH_FACTORY
+    global TOKEN, TREAT_AS_HUMAN, _INITIALIZED, _WORK
     global _SETTINGS
     if _INITIALIZED:
         raise RuntimeError("monitor is already initialized")
@@ -1124,11 +1123,7 @@ def initialize(config_path=None, token_override=None):
         if config_path and os.path.abspath(config_path) != str(_INSTANCE.config):
             raise ValueError("select the isolated configuration with MUSE_DISCORD_CONFIG")
         _INSTANCE.state.mkdir(mode=0o700, parents=True, exist_ok=True)
-        from muse_discord.muse_context import MuseContext
-
-        directory = _INSTANCE.config.parent
         _WORK = WorkStore(_INSTANCE.state / "work.sqlite")
-        _ENRICH_FACTORY = lambda: MuseContext(directory, settings(), _DIRECTORY.scopes)
         from muse_discord.settings import database
         from muse_discord.settings.overlay import OVERLAY_NAME, _read_overlay_doc
 
@@ -1207,6 +1202,13 @@ def main():
         signal.signal(signal.SIGTERM, stop)
         signal.signal(signal.SIGINT, stop)
     state, inbox, status = _start_monitor()
+
+    def enrich_factory():
+        from muse_discord.muse_context import MuseContext
+
+        assert _INSTANCE
+        return MuseContext(_INSTANCE.config.parent, settings(), _DIRECTORY.scopes)
+
     endpoint = (
         serve(
             _INSTANCE.runtime / "worker.sock",
@@ -1214,7 +1216,7 @@ def main():
             worker_uid,
             _STOP.is_set,
             status["wake"].set,
-            _ENRICH_FACTORY,
+            enrich_factory=enrich_factory,
         )
         if _INSTANCE
         else nullcontext()

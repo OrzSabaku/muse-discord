@@ -6,6 +6,7 @@ import os
 import signal
 import socket
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -15,6 +16,7 @@ from muse_discord.work_store import ToolError
 
 MAX_TURNS = 4
 DEADLINE_SECONDS = 510
+CONNECT_ATTEMPTS = 3
 
 
 def tool(call):
@@ -26,24 +28,41 @@ def tool(call):
         return {"error": exc.code}
 
 
+def connect(path):
+    for attempt in range(CONNECT_ATTEMPTS):
+        conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            conn.settimeout(2)
+            conn.connect(path)
+            conn.settimeout(None)
+            return conn
+        except OSError:
+            conn.close()
+            if attempt + 1 < CONNECT_ATTEMPTS:
+                time.sleep(1)
+    return None
+
+
 def bridge(path, context):
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
-        conn.connect(path)
-        with conn.makefile("rb") as reader:
-            message = {"context": context}
-            for turn in range(MAX_TURNS + 1):
-                conn.sendall(encode(message) + b"\n")
-                line = reader.readline(MAX_PACKET + 1)
-                if len(line) > MAX_PACKET or not line.endswith(b"\n"):
-                    break
-                reply = json.loads(line)
-                if not isinstance(reply, dict):
-                    break
-                if set(reply) - {"target", "reminder"} == {"text"}:
-                    return reply
-                if set(reply) != {"tool"} or turn == MAX_TURNS:
-                    break
-                message = {"tool_result": tool(reply["tool"])}
+    conn = connect(path)
+    if conn is None:
+        return {"error": "bridge_unavailable"}
+    # Once a request may have reached Muse, never reconnect and replay it.
+    with conn, conn.makefile("rb") as reader:
+        message = {"context": context}
+        for turn in range(MAX_TURNS + 1):
+            conn.sendall(encode(message) + b"\n")
+            line = reader.readline(MAX_PACKET + 1)
+            if len(line) > MAX_PACKET or not line.endswith(b"\n"):
+                break
+            reply = json.loads(line)
+            if not isinstance(reply, dict):
+                break
+            if set(reply) - {"target", "reminder"} == {"text"}:
+                return reply
+            if set(reply) != {"tool"} or turn == MAX_TURNS:
+                break
+            message = {"tool_result": tool(reply["tool"])}
     return {"text": None}
 
 
@@ -56,7 +75,7 @@ if __name__ == "__main__":
     signal.alarm(DEADLINE_SECONDS)
     try:
         result = bridge(sys.argv[1], json.load(sys.stdin))
-    except TimeoutError, ValueError, RecursionError:
+    except OSError, ValueError, RecursionError:
         result = {"text": None}
     finally:
         signal.alarm(0)
