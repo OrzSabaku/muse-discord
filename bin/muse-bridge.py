@@ -17,6 +17,10 @@ from muse_discord.work_store import ToolError
 CONNECT_ATTEMPTS = 3
 
 
+class DeadlineExpired(Exception):
+    """An assignment deadline must not be retried as a socket timeout."""
+
+
 def tool(call):
     credential = json.loads((Path(os.environ["CREDENTIALS_DIRECTORY"]) / "assignment").read_bytes())
     request = {"op": "tool", "id": credential["id"], "lease": credential["lease"], "call": call}
@@ -34,6 +38,9 @@ def connect(path):
             conn.connect(path)
             conn.settimeout(None)
             return conn
+        except DeadlineExpired:
+            conn.close()
+            raise
         except OSError:
             conn.close()
             if attempt + 1 < CONNECT_ATTEMPTS:
@@ -65,7 +72,7 @@ def bridge(path, context):
 
 
 def timeout(*_):
-    raise TimeoutError()
+    raise DeadlineExpired()
 
 
 if __name__ == "__main__":
@@ -73,7 +80,7 @@ if __name__ == "__main__":
     signal.alarm(DEADLINE_SECONDS)
     try:
         result = bridge(sys.argv[1], json.load(sys.stdin))
-    except OSError, ValueError, RecursionError:
+    except DeadlineExpired, OSError, ValueError, RecursionError:
         result = {"text": None}
     finally:
         signal.alarm(0)

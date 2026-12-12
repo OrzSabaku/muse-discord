@@ -97,6 +97,14 @@ class MuseBridge(unittest.TestCase):
         first.sendall.assert_not_called()
         second.connect.assert_called_once_with("muse.sock")
 
+    def test_assignment_deadline_during_connect_is_not_retried(self):
+        bridge = runpy.run_path(str(ROOT / "bin/muse-bridge.py"))
+        with patch("socket.socket") as factory:
+            factory.return_value.connect.side_effect = bridge["timeout"]
+            with self.assertRaises(bridge["DeadlineExpired"]):
+                bridge["connect"]("muse.sock")
+            factory.assert_called_once()
+
     def start_worker(self, assignment, path):
         (self.root / "assignment").write_text(json.dumps(assignment))
         ipc = str(self.root / "worker.sock")
@@ -147,9 +155,15 @@ class MuseBridge(unittest.TestCase):
                 worker.stdin.write(b"{}")
                 worker.stdin.close()
                 conn, _ = listener.accept()
-                with conn:
+                conn.settimeout(8)
+                with conn, conn.makefile("rb") as reader:
+                    self.assertEqual(json.loads(reader.readline()), {"context": {}})
                     worker.send_signal(signal.SIGALRM)
-                    self.assertEqual(worker.wait(timeout=8), 0)
+                    try:
+                        self.assertEqual(worker.wait(timeout=8), 0)
+                    finally:
+                        if worker.poll() is None:
+                            worker.kill()
                     self.assertEqual(json.load(worker.stdout), {"text": None})
 
     def test_adapter_round_trip(self):
